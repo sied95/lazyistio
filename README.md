@@ -190,10 +190,15 @@ To change any of them, use `:config`: values are kept for each context in
 
 lazyistio is young, and developed against Istio 1.29.
 
+- **Ambient mode has limited support.** Ambient namespaces and waypoints are recognized,
+  but the pods have no Envoy of their own to read: Routes, Clusters, Endpoints, Logs and
+  xDS do not work for them, and the simulation does not follow ztunnel or waypoints.
+  Access applies the rules of a sidecar, which can be wrong for HTTP rules enforced by
+  ztunnel, and does not evaluate policies attached with `targetRefs`.
 - The simulation does not run what an `EnvoyFilter` adds, such as rate limits or Lua,
   nor JWT validation, fault injection, retries and timeouts.
+- The simulation does not read the `Sidecar` resource of the root namespace.
 - Inbound follows VirtualServices, not HTTPRoutes of the Gateway API.
-- Policies attached to a waypoint with `targetRefs` are not evaluated.
 - Routes and policies of other clusters are not visible: only where services run.
 
 ## Development
