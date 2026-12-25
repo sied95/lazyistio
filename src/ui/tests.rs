@@ -1469,6 +1469,8 @@ async fn settings_tell_where_each_value_comes_from(
     #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
 ) {
     let mut app = app_with_settings(&format!("sources-{w}"));
+    // The one of the temporary directory is as long as the system wants.
+    app.config_path = Some("/home/me/.config/lazyistio/config.yaml".into());
     let screen = draw(&mut app, w, h);
     row(&screen, " Settings ");
     assert!(

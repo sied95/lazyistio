@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/sied95/lazyistio/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/sied95/lazyistio/ci.yml?branch=main&style=flat-square&labelColor=0f1318"></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-79c0ff?style=flat-square&labelColor=0f1318">
   <img alt="Istio 1.29" src="https://img.shields.io/badge/Istio-1.29-79c0ff?style=flat-square&labelColor=0f1318">
   <img alt="Read-only" src="https://img.shields.io/badge/cluster-read--only-7ee787?style=flat-square&labelColor=0f1318">
@@ -112,13 +113,21 @@ Also:
 
 ## Install
 
-For now, you need to build lazyistio from source; release binaries should be added soon.
-
-You need [Rust](https://rustup.rs) 1.89 or later. From a clone of this
-repository:
+On macOS and Linux, Intel or ARM:
 
 ```sh
-cargo install --path .
+curl -fsSL "https://github.com/sied95/lazyistio/releases/latest/download/lazyistio-$(uname -s)-$(uname -m).tar.gz" | tar xz lazyistio
+sudo mv lazyistio /usr/local/bin/
+```
+
+All the files, with their checksums, are in the
+[releases](https://github.com/sied95/lazyistio/releases).
+
+Or build it from a clone of this repository, with [Rust](https://rustup.rs) 1.89 or
+later:
+
+```sh
+cargo install --path . --locked
 ```
 
 ## Getting started

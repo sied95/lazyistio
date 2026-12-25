@@ -11,6 +11,11 @@ mod ui;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+// The allocator of musl makes a large Envoy config several times slower to read.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HELP: &str = "\
 Understand and debug an Istio service mesh without leaving the terminal.
 
