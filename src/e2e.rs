@@ -259,7 +259,8 @@ async fn a_real_503_is_followed_to_its_cause() {
     let answers = send("GET", "reviews:9080/reviews/0", 60);
     assert!(answers.contains(&503), "{answers:?}");
 
-    app.press(":logs\n/503\n");
+    // Only the status: a port or an id can also have a 503 in it.
+    app.press(":logs\n/503 uh\n");
     // Envoy writes its log every few seconds.
     let start = Instant::now();
     'read: loop {
