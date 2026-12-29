@@ -6,7 +6,7 @@ use super::text::{
     with_filter, wrap_line,
 };
 use super::theme;
-use crate::app::{App, ClusterState, Focus};
+use crate::app::{App, ClusterState, Focus, State};
 use crate::k8s::{self, Injection, PodInfo};
 use crate::mesh::xds::SyncStatus;
 use crate::palette;
@@ -232,14 +232,14 @@ pub(super) fn render_resources(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(block, area);
 
     // On a very short panel the rows matter more than the kinds.
-    if !app.resources.is_empty() && inner.height >= 3 {
+    if !app.resources().is_empty() && inner.height >= 3 {
         let [kinds, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         frame.render_widget(Paragraph::new(kind_bar(app, kinds.width as usize)), kinds);
         inner = list;
     }
     // The list below may be old or incomplete: say so where it is read.
-    if let Some(e) = &app.resources_err
+    if let Some(e) = app.resources_problem()
         && inner.height >= 2
     {
         let [warning, list] =
@@ -251,7 +251,7 @@ pub(super) fn render_resources(frame: &mut Frame, app: &mut App, area: Rect) {
     if resources.is_empty() {
         let msg = if app.selected_namespace().is_none() {
             "select a namespace".to_string()
-        } else if !app.resources_loaded && app.resources.is_empty() {
+        } else if matches!(app.resources.state(), State::Idle | State::Loading) {
             "loading…".to_string()
         } else if !app.filters.resources.is_empty() {
             "no resources match the filter (esc to clear)".to_string()
@@ -310,7 +310,7 @@ pub(super) fn render_resources(frame: &mut Frame, app: &mut App, area: Rect) {
 /// The kinds present in the namespace, with the one being shown highlighted.
 pub(super) fn kind_bar(app: &App, max: usize) -> Line<'static> {
     let counts = app.resource_counts();
-    let total = app.resources.len();
+    let total = app.resources().len();
     let options: Vec<(Option<&str>, &str, usize)> = std::iter::once((None, "all", total))
         .chain(counts.iter().map(|(k, n)| (Some(*k), palette::tag(k), *n)))
         .collect();

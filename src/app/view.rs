@@ -89,13 +89,27 @@ impl App {
         Some(cursor.map_or(last, |c| c.min(last)))
     }
 
+    /// The ones of the selected namespace, as far as they are known.
+    pub fn resources(&self) -> &[IstioResource] {
+        self.resources.value().map_or(&[], |r| &r.list)
+    }
+
+    /// Why that list is old or incomplete, if it is.
+    pub fn resources_problem(&self) -> Option<String> {
+        if let Some(error) = self.resources.error() {
+            return Some(format!("unable to refresh: {error}"));
+        }
+        let unreadable = &self.resources.value()?.unreadable;
+        (!unreadable.is_empty()).then(|| format!("unable to read {}", unreadable.join(", ")))
+    }
+
     /// Whether the cursor is on the newest line, wherever that is.
     pub fn follows_the_log(&self) -> bool {
         self.open.as_ref().is_some_and(|o| o.logs_cursor.is_none())
     }
 
     pub fn visible_resources(&self) -> Vec<&IstioResource> {
-        self.resources
+        self.resources()
             .iter()
             .filter(|r| self.resource_kind.is_none_or(|k| k == r.kind))
             .filter(|r| {
@@ -111,7 +125,7 @@ impl App {
         KINDS
             .iter()
             .map(|(_, kind, _)| {
-                let count = self.resources.iter().filter(|r| r.kind == *kind).count();
+                let count = self.resources().iter().filter(|r| r.kind == *kind).count();
                 (*kind, count)
             })
             .filter(|(_, count)| *count > 0)

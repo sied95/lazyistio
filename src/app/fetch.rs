@@ -105,7 +105,7 @@ impl App {
     /// Read again everything the detail view shows. Clearing the guards makes
     /// the lazy fetches run on the next frame.
     pub fn refresh_detail(&mut self) {
-        self.resources_ns = None;
+        self.resources.expire();
         self.sync.expire();
         self.sync_from_istioctl = false;
         // What it said may no longer hold. It is slow: only if it was asked for.
@@ -171,7 +171,7 @@ impl App {
             }
             // Results of the cancelled work will not come: ask again if the
             // user returns.
-            self.resources_ns = None;
+            self.resources.expire();
             self.sync.expire();
             self.analyze.clear();
             self.analysis.cursor = 0;
@@ -194,20 +194,13 @@ impl App {
         let Some(ns) = self.settled_namespace() else {
             return;
         };
-        if self.resources_ns.as_deref() == Some(ns.as_str()) {
+        let another = self.resources.of() != Some(&ns);
+        let Some(ticket) = self.resources.start(&ns) else {
             return;
-        }
-        // Another namespace: what is listed does not belong to it. A refresh
-        // of the same one keeps the list until the new one lands.
-        if self.resources.first().is_some_and(|r| r.namespace != ns) {
-            self.resources.clear();
+        };
+        if another {
             self.resources_list = ListState::default();
-            self.resources_err = None;
         }
-        self.resources_loaded = false;
-        self.resources_ns = Some(ns.clone());
-        self.resources_gen += 1;
-        let generation = self.resources_gen;
         let client = self.client.clone();
         let command =
             format!("kubectl get vs,dr,gw,se,ap,pa,sidecars,envoyfilters -n {ns} -o yaml");
@@ -221,7 +214,7 @@ impl App {
                     .collect();
                 (!reasons.is_empty()).then(|| format!("unable to read: {}", reasons.join("; ")))
             },
-            move |result| AppEvent::Resources { generation, result },
+            move |result| AppEvent::Resources(ticket, result),
         );
         self.scope_tasks.push(task);
     }

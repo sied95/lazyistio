@@ -949,7 +949,7 @@ pub(super) fn subset_labels(app: &App, d: &PathDest) -> Option<String> {
     let subset = envoy::parse_cluster_name(&d.cluster)?.subset?;
     let (ns, name) = d.destination_rule.as_ref()?;
     let rule = app
-        .resources
+        .resources()
         .iter()
         .find(|r| r.kind == "DestinationRule" && r.name == *name && r.namespace == *ns)?;
     let labels = rule.manifest["spec"]["subsets"]

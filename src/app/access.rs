@@ -87,7 +87,7 @@ impl App {
     fn listed(&self, kind: &str, namespace: &str, name: &str) -> Option<IstioResource> {
         let same =
             |r: &&IstioResource| r.kind == kind && r.namespace == namespace && r.name == name;
-        self.resources.iter().find(same).cloned()
+        self.resources().iter().find(same).cloned()
     }
 
     fn show_resource(&mut self, resource: IstioResource, from: OpenedFrom) {

@@ -1,7 +1,7 @@
 //! Takes in what the background tasks send.
 
 use super::loaded::Ticket;
-use super::{App, ClusterState, OpenPod, RegistryReading};
+use super::{App, ClusterState, OpenPod, RegistryReading, Resources};
 use crate::commands::Outcome;
 use crate::config::Detected;
 use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo};
@@ -37,11 +37,10 @@ pub enum AppEvent {
         id: u64,
         outcome: Outcome,
     },
-    Resources {
-        generation: u64,
-        /// The resources, plus the kinds that could not be read.
-        result: anyhow::Result<(Vec<IstioResource>, Vec<k8s::Skipped>)>,
-    },
+    Resources(
+        Ticket,
+        anyhow::Result<(Vec<IstioResource>, Vec<k8s::Skipped>)>,
+    ),
     // The answers with a ticket are for the `Loaded` of the same name.
     /// For `envoy`.
     ConfigDump(Ticket, anyhow::Result<EnvoyView>),
@@ -113,38 +112,50 @@ impl App {
         self.workloads_list.select(position.or(clamped));
     }
 
-    /// Replace the resource list, keeping the cursor and the open resource
-    /// pointed at the same objects.
-    ///
-    /// `skipped` are the kinds that could not be read: not knowing about a
-    /// resource is not the same as it being gone.
-    pub fn set_resources(&mut self, resources: Vec<IstioResource>, skipped: &[k8s::Skipped]) {
-        let missing: Vec<&str> = skipped
-            .iter()
-            .filter(|s| !s.absent)
-            .map(|s| s.kind)
-            .collect();
-        self.resources_err =
-            (!missing.is_empty()).then(|| format!("unable to read {}", missing.join(", ")));
+    #[cfg(test)]
+    pub fn read_resources(&mut self, list: Vec<IstioResource>, skipped: Vec<k8s::Skipped>) {
+        let namespace = self.resources.of().unwrap_or("default").to_string();
+        self.resources.expire();
+        let ticket = self.resources.start(&namespace).unwrap();
+        self.receive_resources(ticket, Ok((list, skipped)));
+    }
+
+    /// Take in a fresh list, keeping the cursor and the open resource pointed at
+    /// the same objects.
+    fn receive_resources(
+        &mut self,
+        ticket: Ticket,
+        answer: anyhow::Result<(Vec<IstioResource>, Vec<k8s::Skipped>)>,
+    ) {
         let highlighted = self
             .resources_list
             .selected()
             .and_then(|i| self.visible_resources().get(i).copied().cloned());
-        if let Some(open) = &self.selected_resource {
-            match resources.iter().find(|r| r.is_same(open)) {
+        let answer = answer.map(|(list, skipped)| Resources {
+            list,
+            unreadable: skipped
+                .iter()
+                .filter(|s| !s.absent)
+                .map(|s| s.kind)
+                .collect(),
+        });
+        let failed = answer.is_err();
+        if !self.resources.receive_or_keep(ticket, answer) || failed {
+            return;
+        }
+        if let (Some(open), Some(now)) = (&self.selected_resource, self.resources.value()) {
+            match now.list.iter().find(|r| r.is_same(open)) {
                 Some(fresh) => self.selected_resource = Some(fresh.clone()),
                 // Gone from the namespace it lives in: deleted. When another
                 // namespace was loaded, it is simply out of sight.
-                None if self.resources_ns.as_ref() == Some(&open.namespace)
-                    && !missing.contains(&open.kind.as_str()) =>
+                None if self.resources.of() == Some(&open.namespace)
+                    && !now.unreadable.contains(&open.kind.as_str()) =>
                 {
                     self.close_resource();
                 }
                 None => {}
             }
         }
-        self.resources = resources;
-        self.resources_loaded = true;
         let position =
             highlighted.and_then(|h| self.visible_resources().iter().position(|r| r.is_same(&h)));
         self.resources_list = ListState::default().with_selected(position);
@@ -283,17 +294,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::Resources { generation, result } => {
-                if generation == self.resources_gen {
-                    match result {
-                        Ok((resources, skipped)) => self.set_resources(resources, &skipped),
-                        Err(e) => {
-                            self.resources_err = Some(format!("unable to refresh: {e:#}"));
-                            self.resources_loaded = true;
-                        }
-                    }
-                }
-            }
+            AppEvent::Resources(ticket, result) => self.receive_resources(ticket, result),
             AppEvent::ConfigDump(ticket, result) => self.receive_envoy(ticket, result),
             AppEvent::Analyze(ticket, result) => {
                 let sorted = result.map(|mut messages| {

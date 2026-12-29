@@ -121,7 +121,7 @@ impl App {
             services: self.known_services(),
             workloads: self.ns_workloads().iter().map(|w| w.name.clone()).collect(),
             resources: self
-                .resources
+                .resources()
                 .iter()
                 .map(|r| (r.kind.clone(), r.name.clone()))
                 .collect(),

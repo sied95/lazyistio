@@ -236,7 +236,7 @@ fn app() -> App {
         })
         .collect();
     app.sync = Loaded::ready("default", sync);
-    app.resources = [
+    let resources = [
         ("VirtualService", "bookinfo", "bookinfo → productpage"),
         ("VirtualService", "ratings", "ratings → v1"),
         (
@@ -264,8 +264,7 @@ fn app() -> App {
         manifest: manifest(kind, name),
     })
     .to_vec();
-    app.resources_ns = Some("default".into());
-    app.resources_loaded = true;
+    app.read_resources(resources, vec![]);
     app.read_envoy(Ok(envoy::EnvoyView::new(&config_dump())));
     app.opened().logs = Loaded::ready("default/productpage-v1-54bb874995-r4t6h", logs());
     app.authz = Loaded::ready(
@@ -1118,23 +1117,35 @@ async fn open_resource_follows_the_cursor_and_closes_to_the_workload() {
 #[tokio::test]
 async fn refresh_updates_the_open_resource() {
     let mut app = app_with_resource(2);
-    let mut fresh = app.resources.clone();
+    let mut fresh = app.resources().to_vec();
     fresh.remove(0);
     fresh[1].manifest["spec"]["hosts"] = json!(["novo-host"]);
-    app.set_resources(fresh.clone(), &[]);
+    app.read_resources(fresh.clone(), vec![]);
     // Same object, new content, new position in the list.
     assert_eq!(app.resources_list.selected(), Some(1));
     row(&draw(&mut app, 120, 36), "novo-host");
 
     // Another namespace loaded: what is open stays open.
-    app.resources_ns = Some("payments".into());
-    app.set_resources(vec![], &[]);
+    app.resources = Loaded::with("payments", State::Loading);
+    app.read_resources(vec![], vec![]);
     assert!(app.selected_resource.is_some());
 
     // Deleted from its own namespace: closed.
-    app.resources_ns = Some("default".into());
-    app.set_resources(fresh.split_off(2), &[]);
+    app.resources = Loaded::with("default", State::Loading);
+    app.read_resources(fresh.split_off(2), vec![]);
     assert!(app.selected_resource.is_none());
+}
+
+#[tokio::test]
+async fn resources_that_cannot_be_read_again_stay_with_a_warning() {
+    let mut app = app();
+    app.resources.expire();
+    let ticket = app.resources.start("default").unwrap();
+    let error = Err(anyhow::anyhow!("timeout"));
+    app.apply(AppEvent::Resources(ticket, error));
+    let screen = draw(&mut app, 120, 36);
+    row(&screen, "▲ unable to refresh: timeout");
+    assert_eq!(app.visible_resources().len(), 10);
 }
 
 #[tokio::test]
@@ -1528,14 +1539,14 @@ async fn a_kind_that_cannot_be_read_is_not_taken_for_deleted() {
         error: "timeout".into(),
     };
     let rest: Vec<IstioResource> = app
-        .resources
+        .resources()
         .iter()
         .filter(|r| r.kind != "VirtualService")
         .cloned()
         .collect();
-    app.set_resources(
+    app.read_resources(
         rest.clone(),
-        &[
+        vec![
             skipped("VirtualService", false),
             skipped("EnvoyFilter", true),
         ],
@@ -1545,7 +1556,7 @@ async fn a_kind_that_cannot_be_read_is_not_taken_for_deleted() {
     let screen = draw(&mut app, 120, 36);
     row(&screen, "▲ unable to read VirtualService ");
     assert!(!screen.contains("EnvoyFilter"), "{screen}");
-    app.set_resources(rest, &[]);
+    app.read_resources(rest, vec![]);
     assert!(app.selected_resource.is_none());
     assert!(!draw(&mut app, 120, 36).contains("unable to read"));
 }
@@ -2488,7 +2499,11 @@ async fn simulation_reads_the_sidecar_resource(
     );
     row(&text, "no Sidecar resource in this namespace applies");
 
-    app.resources.push(IstioResource::from_manifest(sidecar));
+    app.resources
+        .value_mut()
+        .unwrap()
+        .list
+        .push(IstioResource::from_manifest(sidecar));
     let text = simulate(&mut app, "payments/");
     row(
         &text,
@@ -3471,7 +3486,7 @@ async fn help_has_every_key_of_the_bottom_line() {
         check(&mut app);
         press(&mut app, "\x1b");
     }
-    app.selected_resource = Some(app.resources[0].clone());
+    app.selected_resource = Some(app.resources()[0].clone());
     check(&mut app);
     app.selected_resource = None;
     app.open = None;

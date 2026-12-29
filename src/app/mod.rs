@@ -111,6 +111,14 @@ pub enum Focus {
     Detail,
 }
 
+#[derive(Default)]
+pub struct Resources {
+    pub list: Vec<IstioResource>,
+    /// Kinds that could not be read: not knowing about a resource is not the
+    /// same as it being gone.
+    pub unreadable: Vec<&'static str>,
+}
+
 /// Tells "still loading" from "failed".
 pub enum ClusterState {
     Idle,
@@ -166,11 +174,9 @@ pub struct App {
     /// Work that only makes sense for `scope`, cancelled when it changes.
     scope_tasks: Vec<(u64, AbortHandle)>,
     pub workloads_list: ListState,
-    pub resources: Vec<IstioResource>,
+    /// The Istio resources of the selected namespace.
+    pub resources: Loaded<Resources>,
     pub resources_list: ListState,
-    /// Namespace that `resources` belong to.
-    pub resources_ns: Option<String>,
-    pub resources_gen: u64,
     pub open: Option<OpenPod>,
     /// The Istio resource open in the detail view. Takes precedence over `open`,
     /// which stays there underneath.
@@ -183,9 +189,6 @@ pub struct App {
     pub filters: Filters,
     /// Kind shown in the Resources panel; `None` for all.
     pub resource_kind: Option<&'static str>,
-    /// Whether `resources` is what the selected namespace has (and not still
-    /// loading).
-    pub resources_loaded: bool,
     pub istiod: ControlPlane,
     pub gateways: Gateways,
     pub whereis: WhereIs,
@@ -193,8 +196,6 @@ pub struct App {
     pub explain: Explain,
     /// Help about the screen, on top of everything.
     pub help: Option<Help>,
-    /// Why some or all resources of the namespace could not be read.
-    pub resources_err: Option<String>,
     pub prompt: Option<Prompt>,
     pub detail_scroll: u16,
     /// Routes shows what comes in instead of what goes out.
@@ -258,18 +259,14 @@ impl App {
             selected_since: None,
             scope_tasks: Vec::new(),
             workloads_list: ListState::default(),
-            resources: Vec::new(),
+            resources: Loaded::default(),
             resources_list: ListState::default(),
-            resources_ns: None,
-            resources_gen: 0,
             open: None,
             selected_resource: None,
             resource_tab: 0,
             detail_tab: 0,
             filters: Filters::default(),
             resource_kind: None,
-            resources_loaded: false,
-            resources_err: None,
             istiod: ControlPlane::default(),
             gateways: Gateways::default(),
             whereis: WhereIs::default(),

@@ -99,7 +99,7 @@ impl<T> Loaded<T> {
     }
 
     /// Read it again, showing it in the meantime. Whether there was anything.
-    pub(super) fn expire(&mut self) -> bool {
+    pub fn expire(&mut self) -> bool {
         self.expired = true;
         self.of.is_some()
     }

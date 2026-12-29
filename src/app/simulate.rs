@@ -438,7 +438,7 @@ impl App {
     pub fn egress_of(&self, request: &Request) -> Option<(String, Egress)> {
         let w = self.pod()?;
         let all = self
-            .resources
+            .resources()
             .iter()
             .filter(|r| r.kind == "Sidecar" && r.namespace == w.namespace);
         let found = sidecar::in_effect(all.map(|r| &r.manifest), &w.labels)?;
