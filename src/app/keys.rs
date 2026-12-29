@@ -116,7 +116,7 @@ impl App {
 
     /// Services the sidecar of the open workload knows, as `name.namespace`.
     fn known_services(&self) -> Vec<String> {
-        let clusters = self.envoy.iter().flat_map(|e| &e.clusters);
+        let clusters = self.envoy.value().into_iter().flat_map(|e| &e.clusters);
         let mut out: Vec<String> = clusters
             .filter_map(|c| crate::mesh::envoy::parse_cluster_name(&c.name))
             .filter(|c| c.direction == "outbound" && !c.fqdn.is_empty())

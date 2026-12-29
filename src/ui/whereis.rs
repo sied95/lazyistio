@@ -77,10 +77,7 @@ pub(super) fn where_view(app: &App, max: usize) -> (Lines, Lines) {
         }
         return (head, text);
     };
-    let own = app
-        .envoy
-        .as_ref()
-        .and_then(|e| e.node.cluster_id.as_deref());
+    let own = app.envoy.value().and_then(|e| e.node.cluster_id.as_deref());
     let mut text = verdict(host, places);
     text.push(Line::default());
     text.extend(table(
@@ -210,7 +207,7 @@ fn table(
 
 /// Where the sidecar of the open workload has endpoints of a host.
 fn sidecar_places(app: &App, host: &str) -> Vec<Place> {
-    let view = app.envoy.iter().flat_map(|e| &e.clusters);
+    let view = app.envoy.value().into_iter().flat_map(|e| &e.clusters);
     let whole = view.filter(|c| {
         envoy::parse_cluster_name(&c.name)
             .is_some_and(|c| c.direction == "outbound" && c.subset.is_none() && c.fqdn == host)
@@ -223,7 +220,7 @@ fn sidecar_places(app: &App, host: &str) -> Vec<Place> {
 
 /// Whether the sidecar of the open workload got what istiod has.
 fn against_sidecar(app: &App, host: &str, places: &BTreeMap<String, Presence>) -> Lines {
-    let (Some(view), Some(w)) = (&app.envoy, &app.selected_workload) else {
+    let (Some(view), Some(w)) = (app.envoy.value(), &app.selected_workload) else {
         return Vec::new();
     };
     let ready: usize = places.values().map(|p| p.ready).sum();

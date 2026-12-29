@@ -8,7 +8,7 @@ use crate::mesh::envoy;
 use ratatui::text::{Line, Span};
 
 pub(super) fn clusters_body(app: &App, max: usize) -> Vec<Line<'static>> {
-    let Some(view) = &app.envoy else {
+    let Some(view) = app.envoy.value() else {
         return config_dump_pending(app);
     };
     let home = home_namespace(app);
@@ -36,7 +36,7 @@ pub(super) fn clusters_body(app: &App, max: usize) -> Vec<Line<'static>> {
 }
 
 pub(super) fn endpoints_body(app: &App, max: usize) -> Vec<Line<'static>> {
-    let Some(view) = &app.envoy else {
+    let Some(view) = app.envoy.value() else {
         return config_dump_pending(app);
     };
     let home = home_namespace(app);

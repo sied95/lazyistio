@@ -362,12 +362,12 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
     }
     let (ns, sa) = (&w.namespace, &w.service_account);
     let version = w.proxy_version.as_deref().unwrap_or("-");
-    let routes = app.showing_inbound() || (app.showing_routes() && app.envoy.is_some());
+    let routes = app.showing_inbound() || (app.showing_routes() && app.envoy.value().is_some());
     let (head, body, cursor, foot) = if routes {
         routes_view(app, max)
     } else if app.on_access_tab() {
         access_view(app, max)
-    } else if app.on_xds_tab() && app.envoy.is_some() {
+    } else if app.on_xds_tab() && app.envoy.value().is_some() {
         xds_view(app, max, unix_now())
     } else {
         let line = app
@@ -532,13 +532,13 @@ pub(super) fn stale_config(app: &App) -> Option<&str> {
     let covered = app.covered() || app.selected_resource.is_some() || app.request.is_some();
     let from_envoy =
         app.simulation.is_some() || matches!(app.detail_tab, 0..=2 | MTLS_TAB | XDS_TAB);
-    let error = app.envoy_err.as_deref()?;
-    (from_envoy && !covered && app.envoy.is_some()).then_some(error)
+    let error = app.envoy.error()?;
+    (from_envoy && !covered && app.envoy.value().is_some()).then_some(error)
 }
 
 /// What to show while there is no config_dump: the error or a loading line.
 pub(super) fn config_dump_pending(app: &App) -> Vec<Line<'static>> {
-    match &app.envoy_err {
+    match app.envoy.error() {
         Some(err) => vec![
             Line::from(fg("✗ unable to read the Envoy configuration", theme::RED)),
             hint(format!("  {err}")),

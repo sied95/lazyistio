@@ -204,11 +204,11 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
     }
     // Only what is loaded: not a loading or an error message.
     let (what, loaded) = match app.detail_tab {
-        1 => ("clusters", app.envoy.is_some()),
-        2 => ("endpoints", app.envoy.is_some()),
+        1 => ("clusters", app.envoy.value().is_some()),
+        2 => ("endpoints", app.envoy.value().is_some()),
         _ => (
             "mTLS report",
-            app.envoy.is_some() && app.peer_auth.value().is_some(),
+            app.envoy.value().is_some() && app.peer_auth.value().is_some(),
         ),
     };
     // Wide enough for nothing to be cut.

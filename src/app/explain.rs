@@ -168,7 +168,7 @@ impl App {
                 && d.endpoints.is_none()
                 && self
                     .envoy
-                    .as_ref()
+                    .value()
                     .is_some_and(|e| e.missing(&d.cluster).is_some())
         };
         let mut out: Vec<&'static str> = Vec::new();

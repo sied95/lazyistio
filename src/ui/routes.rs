@@ -67,7 +67,7 @@ pub(super) fn leads_here(app: &App, cluster: &str) -> bool {
     let Some(w) = app.selected_workload.as_ref().filter(|w| !w.ip.is_empty()) else {
         return false;
     };
-    let mut endpoints = app.envoy.iter().flat_map(|e| &e.endpoints);
+    let mut endpoints = app.envoy.value().into_iter().flat_map(|e| &e.endpoints);
     let services = app.inbound.value().map_or(&[][..], |i| &i.services);
     endpoints.any(|e| e.cluster == cluster && e.address == w.ip)
         || inbound::reaches_all(cluster, &w.namespace, services)
@@ -806,10 +806,7 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
     let plain = |what: &str| Some((what.to_string(), theme::TEXT));
     if here {
         let w = app.selected_workload.as_ref()?;
-        let ports = app
-            .envoy
-            .as_ref()
-            .map(|e| envoy::inbound_ports(&e.clusters));
+        let ports = app.envoy.value().map(|e| envoy::inbound_ports(&e.clusters));
         let ports: String = ports
             .unwrap_or_default()
             .iter()
@@ -854,7 +851,8 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
     }
     let tls = app
         .envoy
-        .iter()
+        .value()
+        .into_iter()
         .flat_map(|e| &e.outbound_tls)
         .find(|(name, _)| *name == d.cluster);
     match tls.map(|(_, tls)| *tls) {
@@ -879,7 +877,7 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
 /// Why the pod's own proxy lacks the cluster its route names, if it does.
 pub(super) fn missing(app: &App, d: &PathDest) -> Option<Missing> {
     app.envoy
-        .as_ref()
+        .value()
         .filter(|_| d.endpoints.is_none())?
         .missing(&d.cluster)
 }

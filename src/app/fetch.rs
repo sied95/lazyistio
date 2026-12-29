@@ -121,7 +121,7 @@ impl App {
         self.spawn_diagnosis();
         if self.selected_workload.is_some() {
             // The current config stays on screen until the new one lands.
-            self.envoy_err = None;
+            self.envoy.expire();
             self.spawn_config_dump_fetch();
         }
     }
@@ -291,12 +291,13 @@ impl App {
         let Some(w) = &self.selected_workload else {
             return;
         };
+        let (namespace, pod) = (w.namespace.clone(), w.name.clone());
+        let Some(ticket) = self.envoy.start(&format!("{namespace}/{pod}")) else {
+            return;
+        };
         let client = self.client.clone();
-        let namespace = w.namespace.clone();
-        let pod = w.name.clone();
         let port = self.profile.envoy_admin_port;
         let command = self.proxy_config_command("all", &namespace, &pod);
-        let name = pod.clone();
         self.spawn_logged(
             (command, false),
             async move {
@@ -304,7 +305,7 @@ impl App {
                 Ok(EnvoyView::new(&dump))
             },
             |_| None,
-            move |result| AppEvent::ConfigDump { pod: name, result },
+            move |result| AppEvent::ConfigDump(ticket, result),
         );
     }
 

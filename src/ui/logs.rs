@@ -31,7 +31,7 @@ pub(super) fn logs_head(app: &App) -> Line<'static> {
         State::Failed(_) => vec![fg("level unknown", theme::GRAY)],
         State::Idle | State::Loading => vec![fg("level …", theme::GRAY)],
     };
-    if let Some(envoy) = &app.envoy {
+    if let Some(envoy) = app.envoy.value() {
         spans.push(fg(" · access log ", theme::GRAY));
         spans.push(match &envoy.access_logging {
             AccessLogging::On => Span::raw("on"),
@@ -50,7 +50,7 @@ pub(super) fn logs_head(app: &App) -> Line<'static> {
 /// What to say when there is no request in the log.
 fn no_requests(app: &App) -> Vec<Line<'static>> {
     let enable = "to enable it mesh-wide: meshConfig.accessLogFile=/dev/stdout";
-    match app.envoy.as_ref().map(|e| &e.access_logging) {
+    match app.envoy.value().map(|e| &e.access_logging) {
         None => vec![
             hint("no requests logged: access logging may be disabled."),
             hint(enable),

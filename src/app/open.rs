@@ -16,8 +16,7 @@ impl App {
         self.selected_workload = Some((*w).clone());
         self.selected_resource = None;
         self.uncover();
-        self.envoy = None;
-        self.envoy_err = None;
+        self.envoy.clear();
         self.routes_cursor = 0;
         self.inbound_cursor = 0;
         self.inbound.clear();

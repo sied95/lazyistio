@@ -54,7 +54,7 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
     text.push(Line::default());
 
     let Some(route) = &s.route else {
-        text.push(match (&app.envoy_err, s.through_gateway) {
+        text.push(match (app.envoy.error(), s.through_gateway) {
             (Some(e), false) => Line::from(fg(
                 format!("✗ unable to read the Envoy configuration: {e}"),
                 theme::RED,
@@ -293,7 +293,8 @@ fn unlisted(app: &App, s: &Simulation, r: &Resolution) -> (String, Color) {
     // The policy for unknown hosts shows in the catch-all of the routes.
     let blocks = app
         .envoy
-        .iter()
+        .value()
+        .into_iter()
         .flat_map(|e| &e.routes)
         .any(|r| r.vhost == "block_all");
     let (what, color) = if blocks {
@@ -347,7 +348,7 @@ fn unlisted_notes(app: &App, s: &Simulation, r: &Resolution) -> Lines {
         return Vec::new();
     }
     // The same service in another namespace, when that is what is known.
-    let clusters = app.envoy.iter().flat_map(|e| &e.clusters);
+    let clusters = app.envoy.value().into_iter().flat_map(|e| &e.clusters);
     let names: Vec<String> = clusters
         .filter_map(|c| envoy::parse_cluster_name(&c.name))
         .filter(|c| c.direction == "outbound")
@@ -456,7 +457,7 @@ fn push_gateway(text: &mut Lines, app: &App, s: &Simulation, id: &(String, Strin
     let home = home_namespace(app);
     let known = app
         .envoy
-        .as_ref()
+        .value()
         .map_or(Vec::new(), |e| e.ports_of(&s.request.host, home));
     let places: Vec<Place> = known
         .iter()
@@ -580,7 +581,7 @@ fn runs_elsewhere(app: &App, s: &Simulation) -> bool {
     let home = home_namespace(app);
     let known = app
         .envoy
-        .as_ref()
+        .value()
         .map_or(Vec::new(), |e| e.ports_of(&s.request.host, home));
     !known.is_empty() && known.iter().all(|(_, cluster)| app.is_elsewhere(cluster))
 }
@@ -854,7 +855,7 @@ fn push_places(text: &mut Lines, app: &App, d: &PathDest) {
         Some(Err(e)) if e.ends_with("not found")
     );
     if no_service {
-        let dns = app.envoy.as_ref().is_some_and(|e| e.node.dns_proxy);
+        let dns = app.envoy.value().is_some_and(|e| e.node.dns_proxy);
         text.push(if dns {
             hint("    no Service in this cluster: the name resolves by the DNS proxy of the sidecar")
         } else {

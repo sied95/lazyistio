@@ -20,13 +20,13 @@ pub(super) fn mtls_body(app: &App, now: i64) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let mut text = vec![heading("Certificates")];
-    match &app.envoy {
+    match app.envoy.value() {
         None => text.extend(config_dump_pending(app)),
         Some(envoy) => push_certificates(&mut text, w, &envoy.secrets, now),
     }
     text.extend([Line::default(), heading("Inbound connections")]);
     push_accepts(&mut text, app, w);
-    if let Some(envoy) = &app.envoy {
+    if let Some(envoy) = app.envoy.value() {
         text.extend([Line::default(), heading("Outbound connections")]);
         push_outbound(&mut text, home_namespace(app), &envoy.outbound_tls);
     }

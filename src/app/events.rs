@@ -42,13 +42,9 @@ pub enum AppEvent {
         /// The resources, plus the kinds that could not be read.
         result: anyhow::Result<(Vec<IstioResource>, Vec<k8s::Skipped>)>,
     },
-    /// Envoy `/config_dump` for the pod named in `pod`. Applied only if that
-    /// pod is still the selected workload.
-    ConfigDump {
-        pod: String,
-        result: anyhow::Result<EnvoyView>,
-    },
     // The answers with a ticket are for the `Loaded` of the same name.
+    /// For `envoy`.
+    ConfigDump(Ticket, anyhow::Result<EnvoyView>),
     Analyze(Ticket, anyhow::Result<Vec<AnalyzeMessage>>),
     Logs(Ticket, anyhow::Result<String>),
     LogLevel(Ticket, anyhow::Result<Level>),
@@ -156,8 +152,15 @@ impl App {
         self.resources_list = ListState::default().with_selected(position);
     }
 
+    #[cfg(test)]
+    pub fn read_envoy(&mut self, answer: anyhow::Result<EnvoyView>) {
+        self.envoy.expire();
+        let ticket = self.envoy.start("test").unwrap();
+        self.receive_envoy(ticket, answer);
+    }
+
     /// Take in a fresh Envoy config, keeping the cursor on its route.
-    pub fn set_envoy(&mut self, view: EnvoyView) {
+    fn receive_envoy(&mut self, ticket: Ticket, answer: anyhow::Result<EnvoyView>) {
         let same = |a: &RouteRow, b: &RouteRow| {
             (&a.config, &a.vhost, &a.route.match_) == (&b.config, &b.vhost, &b.route.match_)
         };
@@ -170,8 +173,10 @@ impl App {
             .visible_pushed()
             .get(self.pushed_cursor)
             .map(|p| (p.kind, p.name.clone()));
-        self.envoy = Some(view);
-        self.envoy_err = None;
+        let failed = answer.is_err();
+        if !self.envoy.receive_or_keep(ticket, answer) || failed {
+            return;
+        }
         let rows = self.visible_routes();
         // Start on the first route someone configured: the rest are defaults.
         self.routes_cursor = match chosen {
@@ -182,7 +187,7 @@ impl App {
                 // may not exist: prefer one that leads somewhere.
                 let has = |cluster: &str| {
                     self.envoy
-                        .as_ref()
+                        .value()
                         .is_some_and(|e| e.missing(cluster).is_none())
                 };
                 let leads = |r: &&RouteRow| destinations(&r.route).iter().any(|d| has(&d.cluster));
@@ -286,16 +291,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::ConfigDump { pod, result } => {
-                let still_selected =
-                    self.selected_workload.as_ref().map(|w| w.name.as_str()) == Some(pod.as_str());
-                if still_selected {
-                    match result {
-                        Ok(view) => self.set_envoy(view),
-                        Err(e) => self.envoy_err = Some(format!("{e:#}")),
-                    }
-                }
-            }
+            AppEvent::ConfigDump(ticket, result) => self.receive_envoy(ticket, result),
             AppEvent::Analyze(ticket, result) => {
                 let sorted = result.map(|mut messages| {
                     crate::mesh::analyze::sort_by_severity(&mut messages);

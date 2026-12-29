@@ -275,7 +275,7 @@ impl App {
         let Some(s) = &self.simulation else {
             return;
         };
-        let own = self.envoy.as_ref().map_or(&[][..], |e| &e.routes);
+        let own = self.envoy.value().map_or(&[][..], |e| &e.routes);
         let home = self
             .selected_workload
             .as_ref()
@@ -301,7 +301,7 @@ impl App {
             })
         } else {
             self.envoy
-                .as_ref()
+                .value()
                 .map(|e| SimulatedRoute::new(simulate::resolve_outbound(e, &s.request, &home)))
         };
         if let Some(s) = &mut self.simulation {
@@ -325,7 +325,7 @@ impl App {
             .services
             .iter()
             .map(|s| format!("{s}.{home}.svc.cluster.local"));
-        let view = self.envoy.as_ref()?;
+        let view = self.envoy.value()?;
         let known = view
             .clusters
             .iter()
@@ -488,7 +488,8 @@ impl App {
             // A ServiceEntry can also describe workloads of the mesh.
             let tls = self
                 .envoy
-                .iter()
+                .value()
+                .into_iter()
                 .flat_map(|e| &e.outbound_tls)
                 .find(|(name, _)| name == cluster);
             return match tls {
@@ -519,7 +520,8 @@ impl App {
         // Service are in it: a subset leaves some out.
         let endpoints: Vec<_> = self
             .envoy
-            .iter()
+            .value()
+            .into_iter()
             .flat_map(|e| &e.endpoints)
             .filter(|e| e.cluster == cluster)
             .collect();

@@ -135,7 +135,7 @@ impl App {
             any(&pods.as_ref().ok()?.iter().collect::<Vec<_>>())
         });
         read.or_else(|| {
-            let endpoints = self.envoy.as_ref()?.endpoints.iter();
+            let endpoints = self.envoy.value()?.endpoints.iter();
             let addresses: BTreeSet<&str> = endpoints
                 .filter(|e| e.cluster == cluster && !e.address.is_empty())
                 .map(|e| e.address.as_str())
@@ -167,7 +167,7 @@ impl App {
         {
             return Some(Remote::Gateway);
         }
-        let own = self.envoy.as_ref()?.node.cluster_id.as_ref()?;
+        let own = self.envoy.value()?.node.cluster_id.as_ref()?;
         e.origin
             .as_ref()
             .is_some_and(|c| c != own)
@@ -176,7 +176,7 @@ impl App {
 
     /// Name of a Kubernetes cluster without the ending they all have here.
     pub fn short_cluster_name(&self, name: &str) -> String {
-        let short = self.envoy.as_ref().and_then(|e| e.short_names.get(name));
+        let short = self.envoy.value().and_then(|e| e.short_names.get(name));
         short.cloned().unwrap_or_else(|| name.to_string())
     }
 
@@ -185,7 +185,8 @@ impl App {
         let mut out: Vec<Place> = Vec::new();
         for e in self
             .envoy
-            .iter()
+            .value()
+            .into_iter()
             .flat_map(|e| &e.endpoints)
             .filter(|e| e.cluster == cluster)
         {
@@ -221,7 +222,7 @@ impl App {
     /// once: `west`, `here + 2 clusters`.
     pub fn whereabouts(&self) -> HashMap<&str, String> {
         let mut found: HashMap<&str, (bool, BTreeSet<Option<&str>>)> = HashMap::new();
-        for e in self.envoy.iter().flat_map(|e| &e.endpoints) {
+        for e in self.envoy.value().into_iter().flat_map(|e| &e.endpoints) {
             let entry = found.entry(e.cluster.as_str()).or_default();
             match self.is_remote(e) {
                 Some(_) => {
@@ -289,7 +290,7 @@ impl App {
     }
 
     pub fn visible_routes(&self) -> Vec<&RouteRow> {
-        let rows = self.envoy.iter().flat_map(|e| &e.routes);
+        let rows = self.envoy.value().into_iter().flat_map(|e| &e.routes);
         rows.filter(|r| route_has_text(r, &self.filters.routes, self.home_namespace()))
             .collect()
     }
@@ -298,7 +299,7 @@ impl App {
     /// selected one.
     pub fn table_rows(&self) -> (Vec<TableRow<'_>>, usize) {
         let (rows, cursor) = if self.show_inbound {
-            let own = self.envoy.as_ref().map_or(&[][..], |e| &e.routes);
+            let own = self.envoy.value().map_or(&[][..], |e| &e.routes);
             let home = self.home_namespace();
             let mut rows = self
                 .inbound

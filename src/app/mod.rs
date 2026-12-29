@@ -204,8 +204,7 @@ pub struct App {
     pub resources_err: Option<String>,
     pub prompt: Option<Prompt>,
     pub detail_scroll: u16,
-    pub envoy: Option<EnvoyView>,
-    pub envoy_err: Option<String>,
+    pub envoy: Loaded<EnvoyView>,
     /// Selected row of the Routes tab, among the visible ones.
     pub routes_cursor: usize,
     /// Same, on the Inbound side.
@@ -308,8 +307,7 @@ impl App {
             help: None,
             prompt: None,
             detail_scroll: 0,
-            envoy: None,
-            envoy_err: None,
+            envoy: Loaded::default(),
             routes_cursor: 0,
             inbound_cursor: 0,
             show_inbound: false,

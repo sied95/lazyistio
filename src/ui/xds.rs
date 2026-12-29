@@ -147,7 +147,7 @@ fn sync_line(app: &App) -> Line<'static> {
         }
         None => fg("○ sync state not reported", theme::GRAY),
     };
-    let all = app.envoy.as_ref().map_or(&[][..], |e| &e.pushed);
+    let all = app.envoy.value().map_or(&[][..], |e| &e.pushed);
     let rejected = all
         .iter()
         .filter(|p| matches!(p.state, State::Rejected { .. }))

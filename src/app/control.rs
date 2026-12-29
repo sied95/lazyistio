@@ -81,7 +81,7 @@ impl App {
 
     /// Resources of the xDS tab that pass the kind and the text filter.
     pub fn visible_pushed(&self) -> Vec<&Pushed> {
-        let all = self.envoy.iter().flat_map(|e| &e.pushed);
+        let all = self.envoy.value().into_iter().flat_map(|e| &e.pushed);
         all.filter(|p| self.pushed_kind.is_none_or(|k| k == p.kind))
             .filter(|p| {
                 has_text(&p.name, &self.filters.pushed)
@@ -92,7 +92,7 @@ impl App {
 
     /// `(kind, count)` of the kinds the proxy received.
     pub fn pushed_counts(&self) -> Vec<(Kind, usize)> {
-        let all = self.envoy.as_ref().map_or(&[][..], |e| &e.pushed);
+        let all = self.envoy.value().map_or(&[][..], |e| &e.pushed);
         Kind::ALL
             .into_iter()
             .map(|kind| (kind, all.iter().filter(|p| p.kind == kind).count()))
@@ -140,7 +140,7 @@ impl App {
         let Some(open) = &self.open_pushed else {
             return;
         };
-        let all = self.envoy.iter().flat_map(|e| &e.pushed);
+        let all = self.envoy.value().into_iter().flat_map(|e| &e.pushed);
         // Gone: what was open stays there to be read.
         if let Some(fresh) = all.into_iter().find(|p| same(p, open.kind, &open.name)) {
             self.open_pushed = Some(OpenPushed::new(fresh));
