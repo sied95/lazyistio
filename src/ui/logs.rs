@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 /// How much the proxy writes, and whether requests are part of it.
 pub(super) fn logs_head(app: &App) -> Line<'static> {
     let mut spans = match app.log_level.state() {
-        State::Ready(level) => {
+        State::Ready(level) | State::Outdated(level, _) => {
             let color = match level.main.as_str() {
                 "debug" | "trace" => theme::YELLOW,
                 _ => theme::TEXT,
@@ -99,7 +99,7 @@ fn entry_row(entry: &proxy_log::Entry, max: usize) -> Line<'static> {
 
 pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
     let logs = match app.logs.state() {
-        State::Ready(logs) => logs,
+        State::Ready(logs) | State::Outdated(logs, _) => logs,
         State::Failed(error) => return vec![error_line(error)],
         State::Idle | State::Loading => return vec![hint("loading istio-proxy logs…")],
     };

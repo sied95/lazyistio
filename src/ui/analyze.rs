@@ -23,7 +23,7 @@ pub(super) fn severity(s: Severity) -> (&'static str, Color) {
 pub(super) fn analyze_view(app: &App, max: usize) -> TableView {
     let only = |line: Line<'static>| (wrap_line(line, max), Vec::new(), None, Vec::new());
     let all = match app.analyze.state() {
-        State::Ready(all) => all,
+        State::Ready(all) | State::Outdated(all, _) => all,
         State::Failed(error) => return only(error_line(error)),
         State::Idle | State::Loading => return only(hint("running istioctl analyze…")),
     };

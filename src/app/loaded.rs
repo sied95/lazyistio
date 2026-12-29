@@ -1,5 +1,7 @@
 //! Data that is read from the cluster, about one pod or namespace at a time.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// What is known of it. The answer to a request other than the last one is
 /// ignored, whatever the order they come in.
 #[derive(Debug)]
@@ -8,7 +10,8 @@ pub struct Loaded<T> {
     of: Option<String>,
     /// To be read again, though it is still worth showing.
     expired: bool,
-    last: Ticket,
+    /// The one that is being waited for, if any.
+    waiting: Option<Ticket>,
     state: State<T>,
 }
 
@@ -19,18 +22,28 @@ pub enum State<T> {
     Ready(T),
     /// Why it could not be read.
     Failed(String),
+    /// What it was, and why it could not be read again.
+    Outdated(T, String),
 }
 
-/// Tells which request an answer is for.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Tells which request an answer is for. No two are the same: a late answer may
+/// find another `Loaded` in the place of the one that asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ticket(u64);
+
+impl Ticket {
+    fn next() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self(LAST.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 impl<T> Default for Loaded<T> {
     fn default() -> Self {
         Self {
             of: None,
             expired: false,
-            last: Ticket::default(),
+            waiting: None,
             state: State::Idle,
         }
     }
@@ -43,14 +56,15 @@ impl<T> Loaded<T> {
         if same && !self.expired {
             return None;
         }
-        // The same thing stays on screen until the new one lands.
-        if !same || !matches!(self.state, State::Ready(_)) {
-            self.state = State::Loading;
-        }
+        self.state = match std::mem::replace(&mut self.state, State::Loading) {
+            // The same thing stays on screen until the new one lands.
+            State::Ready(value) | State::Outdated(value, _) if same => State::Ready(value),
+            _ => State::Loading,
+        };
         self.of = Some(of.to_string());
         self.expired = false;
-        self.last.0 += 1;
-        Some(self.last)
+        self.waiting = Some(Ticket::next());
+        self.waiting
     }
 
     /// Whether the answer was the one it was waiting for.
@@ -58,6 +72,7 @@ impl<T> Loaded<T> {
         if !self.is_waiting_for(ticket) {
             return false;
         }
+        self.waiting = None;
         self.state = match answer {
             Ok(value) => State::Ready(value),
             Err(e) => State::Failed(format!("{e:#}")),
@@ -65,8 +80,22 @@ impl<T> Loaded<T> {
         true
     }
 
+    /// Same, but what was there is kept when there is nothing new.
+    pub(super) fn receive_or_keep(&mut self, ticket: Ticket, answer: anyhow::Result<T>) -> bool {
+        if !self.is_waiting_for(ticket) {
+            return false;
+        }
+        let before = std::mem::replace(&mut self.state, State::Idle);
+        self.receive(ticket, answer);
+        self.state = match (before, std::mem::replace(&mut self.state, State::Idle)) {
+            (State::Ready(value), State::Failed(error)) => State::Outdated(value, error),
+            (_, now) => now,
+        };
+        true
+    }
+
     pub(super) fn is_waiting_for(&self, ticket: Ticket) -> bool {
-        self.of.is_some() && !self.expired && self.last == ticket
+        !self.expired && self.waiting == Some(ticket)
     }
 
     /// Read it again, showing it in the meantime. Whether there was anything.
@@ -76,8 +105,7 @@ impl<T> Loaded<T> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.of = None;
-        self.state = State::Idle;
+        *self = Self::default();
     }
 
     pub(super) fn of(&self) -> Option<&str> {
@@ -90,14 +118,14 @@ impl<T> Loaded<T> {
 
     pub fn value(&self) -> Option<&T> {
         match &self.state {
-            State::Ready(value) => Some(value),
+            State::Ready(value) | State::Outdated(value, _) => Some(value),
             _ => None,
         }
     }
 
     pub fn error(&self) -> Option<&str> {
         match &self.state {
-            State::Failed(error) => Some(error),
+            State::Failed(error) | State::Outdated(_, error) => Some(error),
             _ => None,
         }
     }
@@ -119,7 +147,7 @@ impl<T> Loaded<T> {
 
     pub fn value_mut(&mut self) -> Option<&mut T> {
         match &mut self.state {
-            State::Ready(value) => Some(value),
+            State::Ready(value) | State::Outdated(value, _) => Some(value),
             _ => None,
         }
     }
@@ -177,6 +205,37 @@ mod tests {
         logs.expire();
         logs.start("a").unwrap();
         assert_eq!(logs.state(), &State::Loading);
+    }
+
+    #[test]
+    fn a_failure_can_leave_what_was_there() {
+        let mut envoy = Loaded::default();
+        let ticket = envoy.start("a").unwrap();
+        envoy.receive_or_keep(ticket, Err(anyhow!("refused")));
+        assert_eq!(envoy.state(), &State::Failed("refused".into()));
+        envoy.expire();
+        let ticket = envoy.start("a").unwrap();
+        envoy.receive_or_keep(ticket, Ok("config"));
+        envoy.expire();
+        let ticket = envoy.start("a").unwrap();
+        envoy.receive_or_keep(ticket, Err(anyhow!("refused")));
+        assert_eq!(
+            (envoy.value(), envoy.error()),
+            (Some(&"config"), Some("refused"))
+        );
+        // Trying again: the error is over, not the value.
+        envoy.expire();
+        envoy.start("a").unwrap();
+        assert_eq!(envoy.state(), &State::Ready("config"));
+    }
+
+    #[test]
+    fn an_answer_is_only_for_who_asked() {
+        let mut before: Loaded<&str> = Loaded::default();
+        let mut now = Loaded::default();
+        let late = before.start("a").unwrap();
+        now.start("b").unwrap();
+        assert!(!now.receive(late, Ok("of a")));
     }
 
     #[test]
