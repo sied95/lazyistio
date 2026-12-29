@@ -310,14 +310,18 @@ impl Drop for ProxyLog {
         self.set_level("warning");
         let telemetry = "telemetries.telemetry.istio.io/e2e-no-requests";
         kubectl(&["delete", telemetry, "--ignore-not-found"]);
+        // istiod sends the change to the proxies, which are STALE until they
+        // confirm it. Other tests read their state once.
+        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
 #[tokio::test]
 #[ignore = "requires the lab"]
 async fn the_level_of_the_proxy_and_its_access_log_are_told() {
-    let log = ProxyLog(pod_of("details"));
     let mut app = Lazyistio::on("details").await;
+    // After the app, to be undone while the cluster is still held.
+    let log = ProxyLog(pod_of("details"));
     app.press(":logs\n");
     app.see(&["level warning · access log on"]).await;
     log.set_level("debug");
