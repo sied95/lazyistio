@@ -23,6 +23,12 @@ pub(super) fn step(state: &mut ListState, len: usize, delta: i32) {
     state.select(Some(next));
 }
 
+/// The row `delta` away from `at`, in a list of `rows`.
+fn moved(at: usize, delta: i32, rows: usize) -> usize {
+    let last = rows.saturating_sub(1) as i64;
+    (at as i64 + i64::from(delta)).clamp(0, last) as usize
+}
+
 impl App {
     /// Show one kind of resource, or all. True if that changes anything.
     pub(super) fn show_kind(&mut self, kind: Option<&'static str>) -> bool {
@@ -90,12 +96,20 @@ impl App {
                 None => self.gateways.cursor = 0,
             },
             Focus::Detail if self.analysis.open => self.analysis.cursor = 0,
-            Focus::Detail if self.on_access_tab() => self.access_cursor = 0,
-            Focus::Detail if self.showing_logs() => self.logs_cursor = None,
             Focus::Detail => {
-                self.routes_cursor = 0;
-                self.inbound_cursor = 0;
-                self.pushed_cursor = 0;
+                let (access, logs) = (self.on_access_tab(), self.showing_logs());
+                let Some(open) = &mut self.open else {
+                    return;
+                };
+                if access {
+                    open.access_cursor = 0;
+                } else if logs {
+                    open.logs_cursor = None;
+                } else {
+                    open.routes_cursor = 0;
+                    open.inbound_cursor = 0;
+                    open.pushed_cursor = 0;
+                }
             }
             _ => {}
         }
@@ -116,7 +130,7 @@ impl App {
 
     /// Services the sidecar of the open workload knows, as `name.namespace`.
     fn known_services(&self) -> Vec<String> {
-        let clusters = self.envoy.value().into_iter().flat_map(|e| &e.clusters);
+        let clusters = self.envoy().into_iter().flat_map(|e| &e.clusters);
         let mut out: Vec<String> = clusters
             .filter_map(|c| crate::mesh::envoy::parse_cluster_name(&c.name))
             .filter(|c| c.direction == "outbound" && !c.fqdn.is_empty())
@@ -228,23 +242,21 @@ impl App {
                 self.show_inbound = inbound;
             }
             Command::Simulate => {
-                if self.selected_workload.is_none() {
+                if self.open.is_none() {
                     self.run_command(Command::Tab(self.detail_tab))?;
                 }
                 self.ask_request();
             }
             Command::Tab(tab) => {
-                if self.selected_workload.is_none() {
+                if self.open.is_none() {
                     self.select_highlighted_workload();
                 }
-                if self.selected_workload.is_none() {
+                let Some(open) = &mut self.open else {
                     return Err("open a workload first (:pods)".to_string());
-                }
+                };
+                open.back_to_tabs();
                 self.selected_resource = None;
                 self.uncover();
-                self.open_pushed = None;
-                self.request = None;
-                self.simulation = None;
                 self.detail_tab = tab;
                 self.detail_scroll = 0;
                 self.focus = Focus::Detail;
@@ -283,7 +295,7 @@ impl App {
                     return false;
                 };
                 self.prompt = None;
-                self.command_to_copy = self.selected_workload.as_ref().map(|w| {
+                self.command_to_copy = self.pod().map(|w| {
                     let context = self.kube_context.as_deref();
                     proxy_log::level_command(&level.text, &w.namespace, &w.name, context)
                 });
@@ -578,14 +590,16 @@ impl App {
                     self.detail_scroll = 0;
                 }
             }
-            KeyCode::Char(c) if self.request.is_some() => {
-                let has_diagnosis = self.request.as_ref().is_some_and(|r| r.entry.is_some());
+            KeyCode::Char(c) if self.request().is_some() => {
+                let has_diagnosis = self.request().is_some_and(|r| r.entry.is_some());
                 if let ('1' | '2', true) = (c, has_diagnosis) {
-                    self.request_tab = if c == '1' { 0 } else { 1 };
+                    if let Some(open) = &mut self.open {
+                        open.request_tab = if c == '1' { 0 } else { 1 };
+                    }
                     self.detail_scroll = 0;
                 }
             }
-            KeyCode::Char(_) if self.detail_tab == XDS_TAB && self.open_pushed.is_some() => {}
+            KeyCode::Char(_) if self.detail_tab == XDS_TAB && self.showing_pushed() => {}
             KeyCode::Char('e') if self.on_routes_tab() => {
                 self.show_inbound = !self.show_inbound;
                 self.detail_scroll = 0;
@@ -664,31 +678,35 @@ impl App {
                 let rows = self
                     .access_report()
                     .map_or(0, |(report, _)| report.rows.len());
-                let last = rows.saturating_sub(1) as i64;
-                self.access_cursor =
-                    (self.access_cursor as i64 + delta as i64).clamp(0, last) as usize;
+                if let Some(open) = &mut self.open {
+                    open.access_cursor = moved(open.access_cursor, delta, rows);
+                }
             }
             Focus::Detail if self.showing_logs() => {
-                if let Some(current) = self.log_cursor() {
-                    let last = self.log_lines().len() - 1;
-                    let next = (current as i64 + delta as i64).clamp(0, last as i64) as usize;
-                    self.logs_cursor = (next < last).then_some(next);
+                let lines = self.log_lines().len();
+                if let (Some(current), Some(open)) = (self.log_cursor(), &mut self.open) {
+                    let next = moved(current, delta, lines);
+                    open.logs_cursor = (next + 1 < lines).then_some(next);
                 }
             }
             Focus::Detail if self.showing_inbound() => {
                 let (rows, cursor) = self.table_rows();
-                let last = rows.len().saturating_sub(1) as i64;
-                self.inbound_cursor = (cursor as i64 + delta as i64).clamp(0, last) as usize;
+                let next = moved(cursor, delta, rows.len());
+                if let Some(open) = &mut self.open {
+                    open.inbound_cursor = next;
+                }
             }
             Focus::Detail if self.on_xds_tab() => {
-                let last = self.visible_pushed().len().saturating_sub(1) as i64;
-                self.pushed_cursor =
-                    (self.pushed_cursor as i64 + delta as i64).clamp(0, last) as usize;
+                let rows = self.visible_pushed().len();
+                if let Some(open) = &mut self.open {
+                    open.pushed_cursor = moved(open.pushed_cursor, delta, rows);
+                }
             }
             Focus::Detail if self.showing_routes() => {
-                let last = self.visible_routes().len().saturating_sub(1) as i64;
-                let next = self.routes_cursor as i64 + delta as i64;
-                self.routes_cursor = next.clamp(0, last) as usize;
+                let rows = self.visible_routes().len();
+                if let Some(open) = &mut self.open {
+                    open.routes_cursor = moved(open.routes_cursor, delta, rows);
+                }
             }
             Focus::Detail => {
                 self.detail_scroll = (self.detail_scroll as i32 + delta).max(0) as u16;

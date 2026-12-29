@@ -33,7 +33,7 @@ impl App {
     /// Who can call the open workload, with the rows that pass the filter, and
     /// what it accepts. `None` until it is all loaded.
     pub fn access_report(&self) -> Option<(Report, Accepts)> {
-        let w = self.selected_workload.as_ref()?;
+        let w = self.pod()?;
         let ((policies, _), (peer_auth, _)) = (self.authz.value()?, self.peer_auth.value()?);
         let root = &self.profile.root_namespace;
         let accepts = mtls::accepts(peer_auth, &w.namespace, &w.labels, root);
@@ -55,9 +55,10 @@ impl App {
 
     pub(super) fn open_policy(&mut self) {
         let rule = self.access_report().and_then(|(report, _)| {
+            let at = self.open.as_ref()?.access_cursor;
             report
                 .rows
-                .get(self.access_cursor.min(report.rows.len().saturating_sub(1)))?
+                .get(at.min(report.rows.len().saturating_sub(1)))?
                 .rule
                 .clone()
         });

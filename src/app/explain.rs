@@ -91,9 +91,8 @@ impl App {
 
     /// Requests in the log of the open workload, if it was read.
     pub fn requests(&self) -> Vec<crate::mesh::observability::AccessLog> {
-        self.logs
-            .value()
-            .into_iter()
+        let logs = self.open.as_ref().and_then(|open| open.logs.value());
+        logs.into_iter()
             .flat_map(|l| l.lines())
             .filter_map(parse_access_log)
             .collect()
@@ -104,7 +103,7 @@ impl App {
         if self.covered() || self.selected_resource.is_some() {
             return Vec::new();
         }
-        if let Some(s) = &self.simulation {
+        if let Some(s) = self.simulation() {
             let codes = match s.route.as_ref().map(|r| &r.resolution.outcome) {
                 Some(Outcome::NoRoute) => vec!["NR"],
                 Some(Outcome::UnknownHost) if s.through_gateway => vec!["NR"],
@@ -122,7 +121,7 @@ impl App {
             };
             return codes.into_iter().filter_map(explain::find).collect();
         }
-        if let Some(request) = &self.request {
+        if let Some(request) = self.request() {
             return request
                 .entry
                 .as_ref()
@@ -167,8 +166,7 @@ impl App {
             !foreign
                 && d.endpoints.is_none()
                 && self
-                    .envoy
-                    .value()
+                    .envoy()
                     .is_some_and(|e| e.missing(&d.cluster).is_some())
         };
         let mut out: Vec<&'static str> = Vec::new();

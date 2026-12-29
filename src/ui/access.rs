@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 pub(super) fn access_view(app: &App, max: usize) -> TableView {
     let only = |line: Line<'static>| (wrap_line(line, max), Vec::new(), None, Vec::new());
-    let Some(w) = &app.selected_workload else {
+    let Some(w) = app.pod() else {
         return (Vec::new(), Vec::new(), None, Vec::new());
     };
     if !app.as_peer(w).in_mesh {
@@ -63,7 +63,11 @@ pub(super) fn access_view(app: &App, max: usize) -> TableView {
         );
     }
 
-    let at = app.access_cursor.min(report.rows.len() - 1);
+    let at = app
+        .open
+        .as_ref()
+        .map_or(0, |open| open.access_cursor)
+        .min(report.rows.len() - 1);
     let gap = if max < 60 { " " } else { "  " };
     let home = home_namespace(app);
     let any = |r: &Row| r.what.clone().unwrap_or_else(|| "any request".to_string());

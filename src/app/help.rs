@@ -98,11 +98,11 @@ impl App {
             }
         } else if self.selected_resource.is_some() {
             "resource"
-        } else if self.selected_workload.is_none() {
+        } else if self.open.is_none() {
             "empty"
-        } else if self.simulation.is_some() {
+        } else if self.simulation().is_some() {
             "simulation"
-        } else if self.request.is_some() {
+        } else if self.request().is_some() {
             "request"
         } else {
             match self.detail_tab {
@@ -112,7 +112,7 @@ impl App {
                 LOGS_TAB => "logs",
                 ACCESS_TAB => "access",
                 MTLS_TAB => "mtls",
-                XDS_TAB if self.open_pushed.is_some() => "pushed",
+                XDS_TAB if self.showing_pushed() => "pushed",
                 XDS_TAB => "xds",
                 _ => "endpoints",
             }

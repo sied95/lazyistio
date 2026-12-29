@@ -64,11 +64,11 @@ pub(super) fn side_switch(inbound: bool, max: usize) -> Line<'static> {
 
 /// Whether requests sent to `cluster` can land on the selected pod.
 pub(super) fn leads_here(app: &App, cluster: &str) -> bool {
-    let Some(w) = app.selected_workload.as_ref().filter(|w| !w.ip.is_empty()) else {
+    let Some(w) = app.pod().filter(|w| !w.ip.is_empty()) else {
         return false;
     };
-    let mut endpoints = app.envoy.value().into_iter().flat_map(|e| &e.endpoints);
-    let services = app.inbound.value().map_or(&[][..], |i| &i.services);
+    let mut endpoints = app.envoy().into_iter().flat_map(|e| &e.endpoints);
+    let services = app.inbound().map_or(&[][..], |i| &i.services);
     endpoints.any(|e| e.cluster == cluster && e.address == w.ip)
         || inbound::reaches_all(cluster, &w.namespace, services)
 }
@@ -76,7 +76,7 @@ pub(super) fn leads_here(app: &App, cluster: &str) -> bool {
 /// What the Inbound side has to say besides its rows.
 pub(super) fn inbound_notes(app: &App) -> Lines {
     let home = home_namespace(app);
-    let Some(found) = app.inbound.value() else {
+    let Some(found) = app.inbound() else {
         return vec![hint("resolving services, VirtualServices and gateways…")];
     };
     let warn = |what: String| Line::from(fg(format!("▲ {what}"), theme::YELLOW));
@@ -316,10 +316,7 @@ pub(super) fn routes_view(app: &App, max: usize) -> TableView {
     for (i, (item, r)) in items.iter().zip(&rows).enumerate() {
         let mutual = match item.from {
             Origin::Gateway { gateway, .. } => {
-                let scenario = app
-                    .inbound
-                    .value()
-                    .and_then(|i| i.scenario(gateway, &r.config));
+                let scenario = app.inbound().and_then(|i| i.scenario(gateway, &r.config));
                 scenario.is_some_and(|s| s.is_for_mesh())
             }
             _ => false,
@@ -543,11 +540,10 @@ pub(super) fn path_lines(
         "block_all" => "an unknown host (blocked)".to_string(),
         host => envoy::short_vhost(host, home),
     };
-    let name = app.selected_workload.as_ref().map_or("?", |w| w.owner());
+    let name = app.pod().map_or("?", |w| w.owner());
     let mutual = match item.from {
         Origin::Gateway { gateway, .. } => app
-            .inbound
-            .value()
+            .inbound()
             .and_then(|i| i.scenario(gateway, &r.config))
             .is_some_and(|s| s.is_for_mesh()),
         _ => false,
@@ -805,8 +801,8 @@ fn named_like_a_gateway(fqdn: &str) -> bool {
 fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
     let plain = |what: &str| Some((what.to_string(), theme::TEXT));
     if here {
-        let w = app.selected_workload.as_ref()?;
-        let ports = app.envoy.value().map(|e| envoy::inbound_ports(&e.clusters));
+        let w = app.pod()?;
+        let ports = app.envoy().map(|e| envoy::inbound_ports(&e.clusters));
         let ports: String = ports
             .unwrap_or_default()
             .iter()
@@ -850,8 +846,7 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
         _ => {}
     }
     let tls = app
-        .envoy
-        .value()
+        .envoy()
         .into_iter()
         .flat_map(|e| &e.outbound_tls)
         .find(|(name, _)| *name == d.cluster);
@@ -876,8 +871,7 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
 
 /// Why the pod's own proxy lacks the cluster its route names, if it does.
 pub(super) fn missing(app: &App, d: &PathDest) -> Option<Missing> {
-    app.envoy
-        .value()
+    app.envoy()
         .filter(|_| d.endpoints.is_none())?
         .missing(&d.cluster)
 }

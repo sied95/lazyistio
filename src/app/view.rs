@@ -76,9 +76,8 @@ impl Place {
 
 impl App {
     pub fn log_lines(&self) -> Vec<&str> {
-        self.logs
-            .value()
-            .map_or("", String::as_str)
+        let logs = self.open.as_ref().and_then(|open| open.logs.value());
+        logs.map_or("", String::as_str)
             .lines()
             .filter(|l| has_text(l, &self.filters.logs))
             .collect()
@@ -86,7 +85,13 @@ impl App {
 
     pub fn log_cursor(&self) -> Option<usize> {
         let last = self.log_lines().len().checked_sub(1)?;
-        Some(self.logs_cursor.map_or(last, |c| c.min(last)))
+        let cursor = self.open.as_ref()?.logs_cursor;
+        Some(cursor.map_or(last, |c| c.min(last)))
+    }
+
+    /// Whether the cursor is on the newest line, wherever that is.
+    pub fn follows_the_log(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.logs_cursor.is_none())
     }
 
     pub fn visible_resources(&self) -> Vec<&IstioResource> {
@@ -121,7 +126,7 @@ impl App {
 
     /// Namespace of the open workload: names in it are shown without it.
     pub fn home_namespace(&self) -> &str {
-        let workload = self.selected_workload.as_ref();
+        let workload = self.pod();
         workload.map_or("", |w| w.namespace.as_str())
     }
 
@@ -129,13 +134,13 @@ impl App {
     /// read: Envoy does not tell, and the name of a Service proves nothing.
     pub fn is_gateway(&self, cluster: &str) -> Option<bool> {
         let any = |pods: &[&PodInfo]| (!pods.is_empty()).then(|| pods.iter().any(|p| p.is_gateway));
-        let evidence = self.simulation.as_ref().and_then(|s| s.evidence.as_ref());
+        let evidence = self.simulation().and_then(|s| s.evidence.as_ref());
         let read = evidence.and_then(|e| {
             let pods = e.pods.get(&diagnose::kubernetes_service(cluster)?)?;
             any(&pods.as_ref().ok()?.iter().collect::<Vec<_>>())
         });
         read.or_else(|| {
-            let endpoints = self.envoy.value()?.endpoints.iter();
+            let endpoints = self.envoy()?.endpoints.iter();
             let addresses: BTreeSet<&str> = endpoints
                 .filter(|e| e.cluster == cluster && !e.address.is_empty())
                 .map(|e| e.address.as_str())
@@ -154,8 +159,7 @@ impl App {
         // The port Istio uses for that, or the one of a gateway of the mesh
         // seen here.
         let gateways = self
-            .inbound
-            .value()
+            .inbound()
             .into_iter()
             .flat_map(|i| &i.gateway_routes)
             .flat_map(|g| &g.servers);
@@ -167,7 +171,7 @@ impl App {
         {
             return Some(Remote::Gateway);
         }
-        let own = self.envoy.value()?.node.cluster_id.as_ref()?;
+        let own = self.envoy()?.node.cluster_id.as_ref()?;
         e.origin
             .as_ref()
             .is_some_and(|c| c != own)
@@ -176,7 +180,7 @@ impl App {
 
     /// Name of a Kubernetes cluster without the ending they all have here.
     pub fn short_cluster_name(&self, name: &str) -> String {
-        let short = self.envoy.value().and_then(|e| e.short_names.get(name));
+        let short = self.envoy().and_then(|e| e.short_names.get(name));
         short.cloned().unwrap_or_else(|| name.to_string())
     }
 
@@ -184,8 +188,7 @@ impl App {
     pub fn places(&self, cluster: &str) -> Vec<Place> {
         let mut out: Vec<Place> = Vec::new();
         for e in self
-            .envoy
-            .value()
+            .envoy()
             .into_iter()
             .flat_map(|e| &e.endpoints)
             .filter(|e| e.cluster == cluster)
@@ -222,7 +225,7 @@ impl App {
     /// once: `west`, `here + 2 clusters`.
     pub fn whereabouts(&self) -> HashMap<&str, String> {
         let mut found: HashMap<&str, (bool, BTreeSet<Option<&str>>)> = HashMap::new();
-        for e in self.envoy.value().into_iter().flat_map(|e| &e.endpoints) {
+        for e in self.envoy().into_iter().flat_map(|e| &e.endpoints) {
             let entry = found.entry(e.cluster.as_str()).or_default();
             match self.is_remote(e) {
                 Some(_) => {
@@ -277,11 +280,11 @@ impl App {
 
     /// Whether the detail view shows this tab, with nothing on top of it.
     pub(super) fn showing_tab(&self, tab: usize) -> bool {
-        self.selected_workload.is_some()
+        self.open.is_some()
             && !self.covered()
             && self.selected_resource.is_none()
-            && self.request.is_none()
-            && self.simulation.is_none()
+            && self.request().is_none()
+            && self.simulation().is_none()
             && self.detail_tab == tab
     }
 
@@ -290,7 +293,7 @@ impl App {
     }
 
     pub fn visible_routes(&self) -> Vec<&RouteRow> {
-        let rows = self.envoy.value().into_iter().flat_map(|e| &e.routes);
+        let rows = self.envoy().into_iter().flat_map(|e| &e.routes);
         rows.filter(|r| route_has_text(r, &self.filters.routes, self.home_namespace()))
             .collect()
     }
@@ -299,14 +302,16 @@ impl App {
     /// selected one.
     pub fn table_rows(&self) -> (Vec<TableRow<'_>>, usize) {
         let (rows, cursor) = if self.show_inbound {
-            let own = self.envoy.value().map_or(&[][..], |e| &e.routes);
+            let own = self.envoy().map_or(&[][..], |e| &e.routes);
             let home = self.home_namespace();
             let mut rows = self
-                .inbound
-                .value()
+                .inbound()
                 .map_or_else(Vec::new, |found| inbound::table(found, own, home));
             rows.retain(|r| route_has_text(&r.route, &self.filters.routes, home));
-            (rows, self.inbound_cursor)
+            (
+                rows,
+                self.open.as_ref().map_or(0, |open| open.inbound_cursor),
+            )
         } else {
             let own = |route| TableRow {
                 from: Origin::Own,
@@ -315,7 +320,7 @@ impl App {
             };
             (
                 self.visible_routes().into_iter().map(own).collect(),
-                self.routes_cursor,
+                self.open.as_ref().map_or(0, |open| open.routes_cursor),
             )
         };
         let last = rows.len().saturating_sub(1);

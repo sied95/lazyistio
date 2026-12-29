@@ -18,7 +18,7 @@ pub(super) fn xds_view(app: &App, max: usize, now: i64) -> TableView {
     let items = app.visible_pushed();
     let mut head = vec![sync_line(app), kinds_line(app, max)];
     if items.is_empty() {
-        let filtered = !app.filters.pushed.is_empty() || app.pushed_kind.is_some();
+        let filtered = !app.filters.pushed.is_empty() || app.pushed_kind().is_some();
         let text = if filtered {
             "no resources match the filter"
         } else {
@@ -26,7 +26,11 @@ pub(super) fn xds_view(app: &App, max: usize, now: i64) -> TableView {
         };
         return (head, vec![hint(text)], None, Vec::new());
     }
-    let at = app.pushed_cursor.min(items.len() - 1);
+    let at = app
+        .open
+        .as_ref()
+        .map_or(0, |open| open.pushed_cursor)
+        .min(items.len() - 1);
 
     const TYPE: usize = 4;
     const UPDATED: usize = 9;
@@ -121,10 +125,7 @@ fn ago(at: Option<i64>, now: i64) -> String {
 
 /// Whether istiod considers this proxy up to date, and what it refused.
 fn sync_line(app: &App) -> Line<'static> {
-    let pod = app
-        .selected_workload
-        .as_ref()
-        .map(|w| format!("{}.{}", w.name, w.namespace));
+    let pod = app.pod().map(|w| format!("{}.{}", w.name, w.namespace));
     let status = app
         .sync
         .value()
@@ -147,7 +148,7 @@ fn sync_line(app: &App) -> Line<'static> {
         }
         None => fg("○ sync state not reported", theme::GRAY),
     };
-    let all = app.envoy.value().map_or(&[][..], |e| &e.pushed);
+    let all = app.envoy().map_or(&[][..], |e| &e.pushed);
     let rejected = all
         .iter()
         .filter(|p| matches!(p.state, State::Rejected { .. }))
@@ -173,7 +174,7 @@ fn kinds_line(app: &App, max: usize) -> Line<'static> {
     let mut spans = Vec::new();
     for (kind, tag, n) in options {
         let label = format!("{tag} {n}");
-        spans.push(option(label, kind == app.pushed_kind));
+        spans.push(option(label, kind == app.pushed_kind()));
         spans.push(Span::raw("  "));
     }
     let about = " t to switch";

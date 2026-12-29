@@ -10,6 +10,7 @@ mod help;
 mod keys;
 mod loaded;
 mod open;
+mod open_pod;
 mod settings;
 mod simulate;
 mod view;
@@ -25,6 +26,7 @@ pub use help::page_of;
 #[cfg(test)]
 pub use help::{PAGES, Page};
 pub use loaded::{Loaded, State};
+pub use open_pod::OpenPod;
 pub use simulate::{Gate, Reach, Simulation};
 pub use view::{Place, Remote};
 pub use whereis::{RegistryReading, WhereIs};
@@ -35,11 +37,7 @@ use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo, PodInfo};
 use crate::mesh::analyze::AnalyzeMessage;
 use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::Diagnosis;
-use crate::mesh::envoy::EnvoyView;
-use crate::mesh::inbound::Inbound;
 use crate::mesh::observability::AccessLog;
-use crate::mesh::proxy_log::Level;
-use crate::mesh::pushed::Kind;
 use crate::mesh::xds::ProxyStatus;
 use anyhow::Result;
 use ratatui::widgets::ListState;
@@ -173,9 +171,9 @@ pub struct App {
     /// Namespace that `resources` belong to.
     pub resources_ns: Option<String>,
     pub resources_gen: u64,
-    pub selected_workload: Option<PodInfo>,
-    /// The Istio resource open in the detail view. Takes precedence over
-    /// `selected_workload`, which stays selected underneath.
+    pub open: Option<OpenPod>,
+    /// The Istio resource open in the detail view. Takes precedence over `open`,
+    /// which stays there underneath.
     pub selected_resource: Option<IstioResource>,
     /// Active tab of the resource view: 0 Details, 1 YAML.
     pub resource_tab: usize,
@@ -188,11 +186,6 @@ pub struct App {
     /// Whether `resources` is what the selected namespace has (and not still
     /// loading).
     pub resources_loaded: bool,
-    /// Selected row of the xDS tab, among the visible ones.
-    pub pushed_cursor: usize,
-    /// Type shown in the xDS tab; `None` for all.
-    pub pushed_kind: Option<Kind>,
-    pub open_pushed: Option<OpenPushed>,
     pub istiod: ControlPlane,
     pub gateways: Gateways,
     pub whereis: WhereIs,
@@ -204,37 +197,17 @@ pub struct App {
     pub resources_err: Option<String>,
     pub prompt: Option<Prompt>,
     pub detail_scroll: u16,
-    pub envoy: Loaded<EnvoyView>,
-    /// Selected row of the Routes tab, among the visible ones.
-    pub routes_cursor: usize,
-    /// Same, on the Inbound side.
-    pub inbound_cursor: usize,
     /// Routes shows what comes in instead of what goes out.
     pub show_inbound: bool,
-    /// How traffic reaches the selected workload.
-    pub inbound: Loaded<Inbound>,
     pub analysis: Analysis,
     /// `istioctl analyze` messages for the selected namespace, once asked for.
     pub analyze: Loaded<Vec<AnalyzeMessage>>,
-    /// Recent log lines of the sidecar.
-    pub logs: Loaded<String>,
-    /// How much that sidecar writes in it.
-    pub log_level: Loaded<Level>,
-    /// Selected log line; `None` follows the newest one.
-    pub logs_cursor: Option<usize>,
-    /// The log line open in the detail view, on top of the Logs tab.
-    pub request: Option<OpenRequest>,
-    pub simulation: Option<Simulation>,
-    /// Active tab of the request view: 0 Diagnosis, 1 Full line.
-    pub request_tab: usize,
     request_id: u64,
     /// AuthorizationPolicies affecting the open workload (Access), and why
     /// some are missing, if so.
     pub authz: Loaded<(Vec<AuthzPolicy>, Option<String>)>,
     /// Same for PeerAuthentications (mTLS).
     pub peer_auth: Loaded<(Vec<serde_json::Value>, Option<String>)>,
-    /// Selected row of the Access tab, among the visible ones.
-    pub access_cursor: usize,
     /// Where `selected_resource` was opened from, if not from its panel.
     pub opened_from: Option<OpenedFrom>,
     /// Whether the proxies of the selected namespace are up to date.
@@ -289,7 +262,7 @@ impl App {
             resources_list: ListState::default(),
             resources_ns: None,
             resources_gen: 0,
-            selected_workload: None,
+            open: None,
             selected_resource: None,
             resource_tab: 0,
             detail_tab: 0,
@@ -297,9 +270,6 @@ impl App {
             resource_kind: None,
             resources_loaded: false,
             resources_err: None,
-            pushed_cursor: 0,
-            pushed_kind: None,
-            open_pushed: None,
             istiod: ControlPlane::default(),
             gateways: Gateways::default(),
             whereis: WhereIs::default(),
@@ -307,22 +277,11 @@ impl App {
             help: None,
             prompt: None,
             detail_scroll: 0,
-            envoy: Loaded::default(),
-            routes_cursor: 0,
-            inbound_cursor: 0,
             show_inbound: false,
-            inbound: Loaded::default(),
             analyze: Loaded::default(),
-            logs: Loaded::default(),
-            log_level: Loaded::default(),
-            logs_cursor: None,
-            request: None,
-            simulation: None,
-            request_tab: 0,
             request_id: 0,
             authz: Loaded::default(),
             peer_auth: Loaded::default(),
-            access_cursor: 0,
             opened_from: None,
             analysis: Analysis::default(),
             sync: Loaded::default(),

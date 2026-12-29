@@ -12,8 +12,8 @@ use super::routes::{missing, share_columns, truncate_host};
 use super::text::{truncate, truncate_pod, wrap_line};
 use super::{left_heights, render};
 use crate::app::{
-    ACCESS_TAB, App, AppEvent, ClusterState, Focus, LOGS_TAB, Loaded, MTLS_TAB, PAGES, Page, Reach,
-    RegistryReading, State, XDS_TAB, page_of,
+    ACCESS_TAB, App, AppEvent, ClusterState, Focus, LOGS_TAB, Loaded, MTLS_TAB, OpenPod, PAGES,
+    Page, Reach, RegistryReading, State, XDS_TAB, page_of,
 };
 use crate::commands::Outcome;
 use crate::config::{self, Finding, Setting};
@@ -220,7 +220,7 @@ fn app() -> App {
     ];
     app.workloads_loaded = true;
     app.workloads_list.select(Some(2));
-    app.selected_workload = Some(app.workloads[2].clone());
+    app.open = Some(OpenPod::new(app.workloads[2].clone()));
     app.focus = Focus::Workloads;
     let sync = app
         .workloads
@@ -267,7 +267,7 @@ fn app() -> App {
     app.resources_ns = Some("default".into());
     app.resources_loaded = true;
     app.read_envoy(Ok(envoy::EnvoyView::new(&config_dump())));
-    app.logs = Loaded::ready("default/productpage-v1-54bb874995-r4t6h", logs());
+    app.opened().logs = Loaded::ready("default/productpage-v1-54bb874995-r4t6h", logs());
     app.authz = Loaded::ready(
         "default",
         (
@@ -345,7 +345,7 @@ fn draw(app: &mut App, w: u16, h: u16) -> String {
                 format!("explain-{}", codes.join("-"))
             }
             _ if app.simulating() => {
-                let s = app.simulation.as_ref().unwrap();
+                let s = app.simulation().unwrap();
                 let id = s.request.host.replace('.', "_");
                 format!(
                     "Simulation-{id}-{}-{}",
@@ -386,8 +386,8 @@ fn draw(app: &mut App, w: u16, h: u16) -> String {
                 ];
                 format!("istiod-{}", step.iter().filter(|s| **s).count())
             }
-            None if app.detail_tab == XDS_TAB && app.selected_workload.is_some() => {
-                let open = if app.open_pushed.is_some() {
+            None if app.detail_tab == XDS_TAB && app.open.is_some() => {
+                let open = if app.opened().pushed.is_some() {
                     "open"
                 } else {
                     "table"
@@ -395,24 +395,32 @@ fn draw(app: &mut App, w: u16, h: u16) -> String {
                 format!(
                     "{:?}-xds-{open}-{}-{}",
                     app.focus,
-                    app.pushed_cursor,
-                    app.envoy.value().map_or(0, |e| e.pushed.len())
+                    app.open.as_ref().unwrap().pushed_cursor,
+                    app.envoy().map_or(0, |e| e.pushed.len())
                 )
             }
             Some(r) => format!("{}-{}-{}", r.kind, r.name, app.resource_tab + 1),
-            None if app.request.is_some() => {
-                let ready = app.request.as_ref().is_some_and(|r| r.diagnosis.is_some());
-                format!("Request-{}-{ready}", app.request_tab + 1)
+            None if app.request().is_some() => {
+                let ready = app
+                    .opened()
+                    .request
+                    .as_ref()
+                    .is_some_and(|r| r.diagnosis.is_some());
+                format!("Request-{}-{ready}", app.opened().request_tab + 1)
             }
             None if app.on_access_tab() => {
                 let rows = app.access_report().map_or(0, |(r, _)| r.rows.len());
-                format!("{:?}-access-{rows}-{}", app.focus, app.access_cursor)
+                format!(
+                    "{:?}-access-{rows}-{}",
+                    app.focus,
+                    app.open.as_ref().unwrap().access_cursor
+                )
             }
             None if app.showing_inbound() => {
                 format!(
                     "Inbound-{}",
-                    if app.inbound.value().is_some() {
-                        app.inbound_cursor
+                    if app.opened().inbound.value().is_some() {
+                        app.opened().inbound_cursor
                     } else {
                         9
                     }
@@ -506,7 +514,7 @@ async fn routes_tab_has_the_table_and_the_selected_path(#[case] w: u16, #[case] 
     app.focus = Focus::Detail;
     // Opens on the first route someone configured, not on the first row.
     let screen = draw(&mut app, w, h);
-    assert_eq!(app.routes_cursor, 1);
+    assert_eq!(app.opened().routes_cursor, 1);
     row(&screen, "listener 0.0.0.0:9080 → route \"9080\"");
     row(&screen, "HOST ");
     let jason = row(&screen, "reviews · v2");
@@ -522,13 +530,13 @@ async fn routes_tab_has_the_table_and_the_selected_path(#[case] w: u16, #[case] 
     row(&screen, "0/1 healthy");
     row(&screen, "other requests");
     app.move_selection(9);
-    assert_eq!(app.routes_cursor, 2);
+    assert_eq!(app.opened().routes_cursor, 2);
 }
 
 #[tokio::test]
 async fn routes_tab_on_a_wide_screen() {
     let mut app = app();
-    app.routes_cursor = 2;
+    app.opened().routes_cursor = 2;
     let screen = draw(&mut app, 220, 50);
     row(&screen, "source: VS/reviews");
     row(&screen, "details.default.svc.cluster.local:9080  /*");
@@ -557,7 +565,7 @@ async fn routes_tab_on_a_wide_screen() {
 /// A canary release behind an ingress gateway, seen from the stable pod.
 fn app_with_canary() -> App {
     let mut app = app();
-    let w = app.selected_workload.as_mut().unwrap();
+    let w = &mut app.opened().pod;
     w.name = "cart-service-6b8d5c7f9d-n4w2t".into();
     w.ip = "10.1.2.3".into();
     w.labels = [(
@@ -601,12 +609,12 @@ fn app_with_canary() -> App {
             routes_only("8080", json!([any, ratelimit(8080)])),
             routes_only("9090", json!([any]))]},
     ]});
-    app.envoy = Loaded::default();
+    app.opened().envoy = Loaded::default();
     app.read_envoy(Ok(envoy::EnvoyView::new(&own)));
     let gateway = envoy::route_rows(&json!({"configs": [
         routes_only("http.8080", json!([hosts("cart-service.services.example.com:80")]))]}));
     let own_ref = ("default".to_string(), "cart-service".to_string());
-    app.inbound = Loaded::ready(
+    app.opened().inbound = Loaded::ready(
         "default",
         inbound::Inbound {
             services: vec!["cart-service".into()],
@@ -691,8 +699,8 @@ async fn inbound_side_shows_the_gateway(
 async fn inbound_side_is_plain_when_nothing_was_configured() {
     let mut app = app_with_canary();
     app.show_inbound = true;
-    app.envoy = Loaded::default();
-    let found = app.inbound.value_mut().unwrap();
+    app.opened().envoy = Loaded::default();
+    let found = app.opened().inbound.value_mut().unwrap();
     found.entries.clear();
     found
         .problems
@@ -701,7 +709,7 @@ async fn inbound_side_is_plain_when_nothing_was_configured() {
     row(&screen, "▲ results may be incomplete");
     row(&screen, "no VirtualService in default or istio-system");
     row(&screen, "When another pod calls cart-service");
-    app.inbound = Loaded::default();
+    app.opened().inbound = Loaded::default();
     row(&draw(&mut app, 120, 36), "resolving services");
 }
 
@@ -760,9 +768,9 @@ async fn routes_can_be_filtered_and_survive_a_refresh() {
     press(&mut app, "/\x08\x08\x08\x08\x08\x08\x08details:9080\n");
     assert_eq!(app.visible_routes().len(), 1);
     press(&mut app, "\x1b");
-    app.routes_cursor = 2;
+    app.opened().routes_cursor = 2;
     app.read_envoy(Ok(envoy::EnvoyView::new(&config_dump())));
-    assert_eq!(app.routes_cursor, 2);
+    assert_eq!(app.opened().routes_cursor, 2);
 }
 
 #[tokio::test]
@@ -789,7 +797,7 @@ async fn a_long_route_table_scrolls_above_the_path() {
 #[tokio::test]
 async fn config_dump_failure_is_reported_in_every_envoy_tab() {
     let mut app = app();
-    app.envoy = Loaded::default();
+    app.opened().envoy = Loaded::default();
     app.read_envoy(Err(anyhow::anyhow!("port-forward to 15000")));
     for tab in 0..3 {
         app.detail_tab = tab;
@@ -798,10 +806,33 @@ async fn config_dump_failure_is_reported_in_every_envoy_tab() {
 }
 
 #[tokio::test]
+async fn another_pod_starts_from_scratch() {
+    let mut app = app();
+    let late = app.opened().log_level.start("default/a").unwrap();
+    app.opened().routes_cursor = 3;
+    app.opened().logs_cursor = Some(0);
+    app.workloads_list.select(Some(0));
+    app.select_highlighted_workload();
+    let before = Level {
+        main: "trace".into(),
+        others: vec![],
+    };
+    app.opened().log_level.start("default/b").unwrap();
+    app.apply(AppEvent::LogLevel(late, Ok(before)));
+    app.detail_tab = LOGS_TAB;
+    let screen = draw(&mut app, 120, 36);
+    row(&screen, "level …");
+    row(&screen, "loading istio-proxy logs");
+    let open = app.opened();
+    assert!(open.envoy.value().is_none());
+    assert_eq!((open.routes_cursor, open.logs_cursor), (0, None));
+}
+
+#[tokio::test]
 async fn logs_that_failed_are_loading_again_after_a_refresh() {
     let mut app = app();
     app.detail_tab = LOGS_TAB;
-    app.logs = Loaded::with("default/a", State::Failed("pods is forbidden".into()));
+    app.opened().logs = Loaded::with("default/a", State::Failed("pods is forbidden".into()));
     row(&draw(&mut app, 120, 36), "pods is forbidden");
     app.refresh_detail();
     let screen = draw(&mut app, 120, 36);
@@ -814,7 +845,7 @@ async fn logs_tell_how_much_the_proxy_writes() {
     let mut app = app();
     app.detail_tab = LOGS_TAB;
     let line = "2026-12-24T17:40:59.001Z\terror\tenvoy config external/x.cc:1\tbad route";
-    app.logs = Loaded::ready("default/a", format!("{}\n{line}", logs()));
+    app.opened().logs = Loaded::ready("default/a", format!("{}\n{line}", logs()));
     let screen = draw(&mut app, 120, 36);
     row(&screen, "level … · access log off");
     row(
@@ -831,8 +862,8 @@ async fn logs_tell_how_much_the_proxy_writes() {
         ("rbac".to_string(), "trace".to_string()),
     ];
     let main = "debug".to_string();
-    app.log_level = Loaded::ready("default/a", Level { main, others });
-    app.envoy.value_mut().unwrap().access_logging = AccessLogging::On;
+    app.opened().log_level = Loaded::ready("default/a", Level { main, others });
+    app.opened().envoy.value_mut().unwrap().access_logging = AccessLogging::On;
     let screen = draw(&mut app, 80, 24);
     row(&screen, "level debug (+1 others) · access log on");
 }
@@ -845,8 +876,8 @@ async fn logs_tell_how_much_the_proxy_writes() {
 async fn logs_without_requests_say_why(#[case] logging: AccessLogging, #[case] expected: &str) {
     let mut app = app();
     app.detail_tab = LOGS_TAB;
-    app.logs = Loaded::ready("default/a", "2026-12-24T17:40:58Z\tinfo\tready".to_string());
-    app.envoy.value_mut().unwrap().access_logging = logging;
+    app.opened().logs = Loaded::ready("default/a", "2026-12-24T17:40:58Z\tinfo\tready".to_string());
+    app.opened().envoy.value_mut().unwrap().access_logging = logging;
     row(&draw(&mut app, 120, 36), expected);
 }
 
@@ -901,7 +932,7 @@ async fn logs_cursor_scrolls_only_as_needed() {
     let mut app = app();
     app.detail_tab = LOGS_TAB;
     app.focus = Focus::Detail;
-    app.logs = Loaded::ready(
+    app.opened().logs = Loaded::ready(
         "default/productpage-v1-54bb874995-r4t6h",
         (1..=90).map(|i| format!("line-{i:02}\n")).collect(),
     );
@@ -926,7 +957,7 @@ fn app_with_request() -> App {
 }
 
 fn diagnose_open_request(app: &mut App) {
-    let request = app.request.as_mut().unwrap();
+    let request = app.opened().request.as_mut().unwrap();
     let entry = request.entry.clone().unwrap();
     let labels = |v: Value| v.as_object().unwrap().clone();
     let subset = |v: &str| json!({"name": v, "labels": {"version": v}});
@@ -956,10 +987,10 @@ async fn screens_of_a_request(
     #[values(0, 1)] tab: usize,
 ) {
     let mut app = app_with_request();
-    assert_eq!(app.request_tab, 0);
+    assert_eq!(app.opened().request_tab, 0);
     row(&draw(&mut app, w, h), "collecting evidence");
     diagnose_open_request(&mut app);
-    app.request_tab = tab;
+    app.opened().request_tab = tab;
     let screen = draw(&mut app, w, h);
     row(&screen, "Request · 17:41:02");
     if tab == 0 {
@@ -1008,7 +1039,7 @@ async fn a_line_that_is_not_a_request_opens_as_text() {
 async fn detail_scrolls_to_the_very_last_line() {
     let mut app = app();
     app.detail_tab = LOGS_TAB;
-    app.logs = Loaded::ready(
+    app.opened().logs = Loaded::ready(
         "default/productpage-v1-54bb874995-r4t6h",
         (1..=90).map(|i| format!("line-{i:02}\n")).collect(),
     );
@@ -1176,7 +1207,7 @@ fn app_with_mtls(age: i64) -> App {
         name: name.into(),
         certs,
     };
-    let envoy = app.envoy.value_mut().unwrap();
+    let envoy = app.opened().envoy.value_mut().unwrap();
     envoy.secrets = vec![
         // Half an hour of slack keeps the whole hours stable while tests run.
         secret(
@@ -1256,7 +1287,7 @@ async fn mtls_tab_points_out_what_is_wrong() {
     let mut app = app_with_mtls(23 * 3600);
     row(&draw(&mut app, 180, 50), "▲ 1h left, renewal overdue");
     let mut app = app_with_mtls(26 * 3600);
-    let secrets = &mut app.envoy.value_mut().unwrap().secrets;
+    let secrets = &mut app.opened().envoy.value_mut().unwrap().secrets;
     secrets[0].certs[0].issuer = "O=old-ca".into();
     secrets[0].certs[0].names = vec!["spiffe://cluster.local/ns/default/sa/other".into()];
     app.peer_auth = Loaded::ready(
@@ -1274,8 +1305,8 @@ async fn mtls_tab_points_out_what_is_wrong() {
     row(&screen, "Istio default");
     row(&screen, "▲ incomplete result");
 
-    app.envoy.value_mut().unwrap().secrets.clear();
-    app.selected_workload.as_mut().unwrap().has_sidecar = false;
+    app.opened().envoy.value_mut().unwrap().secrets.clear();
+    app.opened().pod.has_sidecar = false;
     let screen = draw(&mut app, 180, 50);
     row(&screen, "✗ the proxy has no workload certificate");
     row(&screen, "○ NOT ENFORCED");
@@ -1328,7 +1359,7 @@ async fn simulation_follows_the_request(
 ) {
     let mut app = app_with_canary();
     // Starts from a request that takes the selected route.
-    app.routes_cursor = 0;
+    app.opened().routes_cursor = 0;
     press(&mut app, "s");
     assert_eq!(
         app.prompt.as_ref().unwrap().text,
@@ -1346,7 +1377,7 @@ async fn simulation_follows_the_request(
         evidence: ok.clone(),
     });
     assert!(
-        app.simulation.as_ref().unwrap().evidence.is_none(),
+        app.simulation().unwrap().evidence.is_none(),
         "an answer to something else"
     );
     app.apply(AppEvent::Simulated { id, evidence: ok });
@@ -1419,14 +1450,19 @@ async fn simulation_through_the_gateway() {
 
     // `e` sends it from the workload, whose sidecar does not know the host.
     press(&mut app, "e");
-    assert!(!app.simulation.as_ref().unwrap().through_gateway);
+    assert!(!app.simulation().unwrap().through_gateway);
     row(
         &draw(&mut app, 180, 50),
         "The sidecar does not know cart-service.services.example.com",
     );
     // No gateway at all. The numbers of the tabs work too.
     press(&mut app, "2");
-    app.inbound.value_mut().unwrap().gateway_routes.clear();
+    app.opened()
+        .inbound
+        .value_mut()
+        .unwrap()
+        .gateway_routes
+        .clear();
     let view = envoy::EnvoyView::new(&config_dump());
     app.read_envoy(Ok(view));
     row(
@@ -1438,7 +1474,7 @@ async fn simulation_through_the_gateway() {
 #[tokio::test]
 async fn simulation_does_not_guess() {
     let mut app = app_with_canary();
-    app.routes_cursor = 1;
+    app.opened().routes_cursor = 1;
     press(&mut app, "s\n");
     let see = |app: &mut App, evidence: SimulationEvidence| {
         let id = app.request_id();
@@ -1463,7 +1499,7 @@ async fn simulation_does_not_guess() {
     row(&screen, "? policies not checked: forbidden");
     // mTLS comes before the policies.
     let strict = json!({"metadata": {"namespace": "default", "name": "pa"}, "spec": {"mtls": {"mode": "STRICT"}}});
-    app.selected_workload.as_mut().unwrap().has_sidecar = false;
+    app.opened().pod.has_sidecar = false;
     let screen = see(&mut app, simulated(vec![], vec![strict], None));
     row(
         &screen,
@@ -1762,8 +1798,7 @@ async fn y_copies_a_diagnosis_with_its_log_line() {
         "{text}"
     );
     assert!(
-        text.trim_end()
-            .ends_with(&app.request.as_ref().unwrap().line),
+        text.trim_end().ends_with(&app.request().unwrap().line),
         "{text}"
     );
 
@@ -1877,13 +1912,7 @@ async fn slash_filters_the_list_in_focus() {
     assert_eq!(app.selected_ns_workloads().len(), 3);
     row(&draw(&mut app, 120, 36), "enter apply");
     press(&mut app, "\n↓\n");
-    assert!(
-        app.selected_workload
-            .as_ref()
-            .unwrap()
-            .name
-            .starts_with("reviews-v2")
-    );
+    assert!(app.pod().as_ref().unwrap().name.starts_with("reviews-v2"));
     app.focus = Focus::Workloads;
     row(&draw(&mut app, 120, 36), "Workloads · default /REV");
     // Esc in the prompt restores the filter; Esc in the list drops it.
@@ -1917,7 +1946,14 @@ async fn logs_can_be_filtered_and_diagnosed() {
     row(&screen, "/ 503 ");
     press(&mut app, "\n");
     assert_eq!(
-        app.request.as_ref().unwrap().entry.as_ref().unwrap().status,
+        app.opened()
+            .request
+            .as_ref()
+            .unwrap()
+            .entry
+            .as_ref()
+            .unwrap()
+            .status,
         503
     );
     // Back to the logs, still filtered.
@@ -2143,7 +2179,7 @@ async fn pushes_can_be_narrowed_opened_and_copied() {
     row(&screen, "/v3");
     assert!(!screen.contains("✗ virtualInbound"), "{screen}");
     press(&mut app, "\x1bt");
-    assert_eq!(app.pushed_kind, Some(Kind::Listener));
+    assert_eq!(app.opened().pushed_kind, Some(Kind::Listener));
     assert_eq!(app.visible_pushed().len(), 2);
     press(&mut app, "\n");
     let screen = draw(&mut app, 120, 36);
@@ -2155,13 +2191,13 @@ async fn pushes_can_be_narrowed_opened_and_copied() {
     assert_eq!(copied(&mut app).0, "YAML of listener virtualInbound");
 
     // Fixed in the meantime: the open resource and the cursor follow.
-    let fresh = app_with_pushes(false).envoy.value().unwrap().clone();
+    let fresh = app_with_pushes(false).envoy().unwrap().clone();
     app.read_envoy(Ok(fresh));
     row(&draw(&mut app, 120, 36), "LDS virtualInbound");
     // Closed step by step: the resource, the type, then the app.
     assert!(!press(&mut app, "\x1b"));
     assert!(!press(&mut app, "\x1b"));
-    assert_eq!(app.pushed_kind, None);
+    assert_eq!(app.opened().pushed_kind, None);
     assert!(!draw(&mut app, 120, 36).contains("rejected"));
     assert!(press(&mut app, "\x1b"));
 }
@@ -2300,11 +2336,11 @@ async fn a_route_to_a_missing_cluster_tells_why(
             vhost("ratings", 80, cluster("80|v1|ratings")),
         ]}}]}),
     );
-    app.envoy = Loaded::default();
+    app.opened().envoy = Loaded::default();
     app.read_envoy(Ok(envoy::EnvoyView::new(&dump)));
     // Starts on a route that works.
     assert!(
-        app.visible_routes()[app.routes_cursor]
+        app.visible_routes()[app.open.as_ref().unwrap().routes_cursor]
             .vhost
             .ends_with(":9080")
     );
@@ -2331,7 +2367,7 @@ async fn a_route_to_a_missing_cluster_tells_why(
         ("ratings", "✗", &["the sidecar does not know ratings"]),
     ] {
         app.filters.routes = filter.to_string();
-        app.routes_cursor = 0;
+        app.opened().routes_cursor = 0;
         let screen = draw(&mut app, w, h);
         let line = screen
             .lines()
@@ -2404,7 +2440,7 @@ async fn the_path_tells_who_is_at_the_other_end() {
         (cluster(hosts[3]), Outbound::Auto(1, 1)),
         (cluster(hosts[4]), Outbound::Auto(0, 1)),
     ];
-    app.envoy = Loaded::ready("test", view);
+    app.opened().envoy = Loaded::ready("test", view);
     app.workloads[0].ip = "10.0.0.0".into();
     app.workloads[0].is_gateway = true;
     app.focus = Focus::Detail;
@@ -2489,9 +2525,10 @@ async fn simulation_reads_the_sidecar_resource(
 async fn a_service_entry_can_be_part_of_the_mesh() {
     let mut app = app_with_canary();
     let cluster = "outbound|80||relay.mesh.internal".to_string();
-    app.envoy.value_mut().unwrap().outbound_tls = vec![(cluster.clone(), Outbound::Auto(1, 1))];
+    app.opened().envoy.value_mut().unwrap().outbound_tls =
+        vec![(cluster.clone(), Outbound::Auto(1, 1))];
     press(&mut app, "s\n");
-    let s = app.simulation.as_ref().unwrap();
+    let s = app.simulation().unwrap();
     assert!(matches!(app.reach(s, &cluster), Reach::Unknown(_)));
     assert!(matches!(
         app.reach(s, "outbound|80||api.example.com"),
@@ -2511,7 +2548,7 @@ async fn east_west_gateways_pass_connections_on(
         "istio-system".to_string(),
         "cross-network-gateway".to_string(),
     );
-    app.inbound.value_mut().unwrap().east_west = vec![inbound::EastWest {
+    app.opened().inbound.value_mut().unwrap().east_west = vec![inbound::EastWest {
         gateway: gateway.clone(),
         only: true,
         hosts: vec!["*.local".into()],
@@ -2524,7 +2561,7 @@ async fn east_west_gateways_pass_connections_on(
         .iter()
         .position(|r| matches!(r.from, Origin::EastWest { .. }))
         .unwrap();
-    app.inbound_cursor = at;
+    app.opened().inbound_cursor = at;
     let screen = draw(&mut app, w, h);
     row(&screen, "other networks, via");
     if h > 24 {
@@ -2582,7 +2619,7 @@ async fn east_west_gateways_pass_connections_on(
         &see(&mut app, plain),
         "is not reachable from other networks",
     );
-    app.inbound.value_mut().unwrap().east_west[0].hosts = vec!["*.other".into()];
+    app.opened().inbound.value_mut().unwrap().east_west[0].hosts = vec!["*.other".into()];
     press(&mut app, "s\n");
     row(
         &see(&mut app, simulated(vec![], vec![], None)),
@@ -2590,13 +2627,15 @@ async fn east_west_gateways_pass_connections_on(
     );
 
     // A service its own sidecar does not know, by the egress of a Sidecar.
-    app.inbound.value_mut().unwrap().east_west[0].hosts = vec!["*.local".into()];
-    app.envoy
+    app.opened().inbound.value_mut().unwrap().east_west[0].hosts = vec!["*.local".into()];
+    app.opened()
+        .envoy
         .value_mut()
         .unwrap()
         .routes
         .retain(|r| !r.vhost.starts_with("cart-service"));
-    app.envoy
+    app.opened()
+        .envoy
         .value_mut()
         .unwrap()
         .clusters
@@ -2614,7 +2653,7 @@ async fn a_host_the_gateway_lacks_comes_with_what_it_has() {
     app.show_inbound = true;
     let gateway = json!({"spec": {"servers": [
         {"port": {"number": 15443, "name": "tls", "protocol": "HTTPS"}, "tls": {"mode": "ISTIO_MUTUAL"}, "hosts": ["*"]}]}});
-    let routes = &mut app.inbound.value_mut().unwrap().gateway_routes[0];
+    let routes = &mut app.opened().inbound.value_mut().unwrap().gateway_routes[0];
     routes.servers = gateway::servers_of(&gateway);
     press(&mut app, &format!("s{}nothing/\n", "\x08".repeat(80)));
     let screen = draw(&mut app, 180, 50);
@@ -2624,7 +2663,7 @@ async fn a_host_the_gateway_lacks_comes_with_what_it_has() {
     row(&screen, "to here  cart-service.services.example.com:80");
 
     // Terminating mTLS, it is called with plain HTTP by the applications.
-    app.inbound.value_mut().unwrap().gateway_routes[0]
+    app.opened().inbound.value_mut().unwrap().gateway_routes[0]
         .routes
         .iter_mut()
         .for_each(|r| r.config = "https.15443.tls.public.edge".into());
@@ -2649,7 +2688,7 @@ async fn a_mutual_gateway_needs_the_full_name() {
     let full = "cart-service.default.svc.cluster.local";
     let gateway = json!({"spec": {"servers": [
         {"port": {"number": 15443, "name": "tls", "protocol": "HTTPS"}, "tls": {"mode": "ISTIO_MUTUAL"}, "hosts": ["*.local"]}]}});
-    let found = app.inbound.value_mut().unwrap();
+    let found = app.opened().inbound.value_mut().unwrap();
     let routes = &mut found.gateway_routes[0];
     routes.servers = gateway::servers_of(&gateway);
     let rename = |r: &mut envoy::RouteRow| {
@@ -2666,7 +2705,7 @@ async fn a_mutual_gateway_needs_the_full_name() {
         .iter_mut()
         .for_each(rename);
 
-    app.inbound_cursor = 1;
+    app.opened().inbound_cursor = 1;
     let screen = draw(&mut app, 180, 50);
     row(&screen, "other clusters, via gateway edge/public");
     row(&screen, "client in another cluster ─▶ its own sidecar");
@@ -2858,7 +2897,7 @@ async fn simulation_picks_the_port_of_the_gateway() {
     app.show_inbound = true;
     let vs = json!({"metadata": {"namespace": "default", "name": "db"}, "spec": {"tls": [{
         "match": [{"sniHosts": ["db.example.com"]}], "route": [{"destination": {"host": "cart-service", "port": {"number": 80}}}]}]}});
-    let found = app.inbound.value_mut().unwrap();
+    let found = app.opened().inbound.value_mut().unwrap();
     found.entries[0].tls = inbound::tls_rows(&vs);
     let routes = &mut found.gateway_routes[0];
     let mesh = routes.routes.iter().cloned().map(|mut r| {
@@ -2899,7 +2938,7 @@ async fn simulation_picks_the_port_of_the_gateway() {
     row(&text, "The connection goes to cart-service :80");
     row(&text, "✓ gateway   :443 TLS PASSTHROUGH");
     // Only plain HTTP is served.
-    app.inbound.value_mut().unwrap().gateway_routes[0]
+    app.opened().inbound.value_mut().unwrap().gateway_routes[0]
         .servers
         .truncate(1);
     press(
@@ -2918,7 +2957,7 @@ async fn simulation_picks_the_port_of_the_gateway() {
 async fn a_service_of_another_namespace_is_pointed_out() {
     let mut app = app_with_canary();
     app.show_inbound = true;
-    let routes = &mut app.inbound.value_mut().unwrap().gateway_routes[0];
+    let routes = &mut app.opened().inbound.value_mut().unwrap().gateway_routes[0];
     let mut other = routes.routes[1].clone();
     other.vhost = "broker.audit.svc.cluster.local:80".into();
     other.spec.domains = vec!["broker.audit.svc.cluster.local".to_string()].into();
@@ -2938,10 +2977,11 @@ async fn a_service_of_another_namespace_is_pointed_out() {
     assert!(!simulate(&mut app, "broker.audit/").contains("404:"));
 
     // The same from the workload, by what its sidecar knows.
-    app.simulation = None;
+    app.opened().simulation = None;
     app.show_inbound = false;
     let name = "outbound|80||broker.audit.svc.cluster.local".to_string();
-    app.envoy
+    app.opened()
+        .envoy
         .value_mut()
         .unwrap()
         .clusters
@@ -2965,7 +3005,7 @@ async fn services_of_another_cluster() {
     let route = json!({"configs": [{"dynamic_route_configs": [{"route_config": {"name": "80", "virtual_hosts": [
         {"name": "broker.default.svc.cluster.local:80", "domains": ["broker.default.svc.cluster.local", "broker"],
          "routes": [{"match": {"prefix": "/"}, "route": {"cluster": broker}}]}]}}]}]});
-    let view = app.envoy.value_mut().unwrap();
+    let view = app.opened().envoy.value_mut().unwrap();
     view.routes.extend(envoy::route_rows(&route));
     view.clusters.push(envoy::ClusterEntry {
         name: broker.clone(),
@@ -3012,10 +3052,10 @@ async fn services_of_another_cluster() {
         "? remote    the gateway and the policies of the other cluster",
     );
     assert!(!text.contains("not found"), "{text}");
-    app.envoy.value_mut().unwrap().node.dns_proxy = true;
+    app.opened().envoy.value_mut().unwrap().node.dns_proxy = true;
     row(&copied(&mut app).1, "the name resolves by the DNS proxy");
     // Coming in is not how it is reached.
-    app.simulation = None;
+    app.opened().simulation = None;
     app.show_inbound = true;
     let text = simulate(&mut app, "broker/", Ok(vec![]));
     row(
@@ -3027,10 +3067,11 @@ async fn services_of_another_cluster() {
         "runs in  cluster west, by the gateway there 34.1.2.3:15443",
     );
     row(&text, "press e to call it from this workload");
-    app.simulation = None;
+    app.opened().simulation = None;
     app.show_inbound = false;
     // Pods on both sides.
-    app.envoy
+    app.opened()
+        .envoy
         .value_mut()
         .unwrap()
         .endpoints
@@ -3058,7 +3099,7 @@ async fn services_of_another_cluster() {
     press(&mut app, "1");
 
     // Coming in, the gateway here is not the one that has it.
-    app.simulation = None;
+    app.opened().simulation = None;
     app.show_inbound = true;
     let text = simulate(&mut app, "broker/", Ok(vec![]));
     row(&text, "404");
@@ -3092,7 +3133,7 @@ async fn route_tables_tell_the_cluster(
             ..Default::default()
         }
     };
-    let view = app.envoy.value_mut().unwrap();
+    let view = app.opened().envoy.value_mut().unwrap();
     view.endpoints.retain(|e| !e.cluster.contains("details"));
     for i in 1..4 {
         view.endpoints.push(endpoint(
@@ -3111,7 +3152,7 @@ async fn route_tables_tell_the_cluster(
         ));
     }
     app.focus = Focus::Detail;
-    app.routes_cursor = 0;
+    app.opened().routes_cursor = 0;
     let screen = draw(&mut app, w, h);
     let line = |needle: &str| {
         let hit = |l: &&str| l.contains(needle) && l.contains("100%") && !l.contains('┆');
@@ -3188,7 +3229,7 @@ async fn where_a_service_runs(#[values((80, 24), (120, 36), (180, 50))] (w, h): 
     // From a route: another service, without asking again.
     press(&mut app, "\x1b");
     app.focus = Focus::Detail;
-    app.routes_cursor = 0;
+    app.opened().routes_cursor = 0;
     press(&mut app, "w");
     assert_eq!(app.whereis.host, "details.default.svc.cluster.local");
     let (_, text) = copied(&mut app);
@@ -3205,7 +3246,7 @@ async fn where_a_service_runs(#[values((80, 24), (120, 36), (180, 50))] (w, h): 
         "✗ unable to ask istiod: /debug/registryz of istiod-1: answered HTTP/1.1 403",
     );
     // istiod has pods that the sidecar did not get.
-    app.envoy.value_mut().unwrap().endpoints.clear();
+    app.opened().envoy.value_mut().unwrap().endpoints.clear();
     row(
         &copied(&mut app).1,
         "▲ the sidecar of productpage-v1 has none of these endpoints",
@@ -3219,14 +3260,14 @@ async fn where_a_service_runs(#[values((80, 24), (120, 36), (180, 50))] (w, h): 
 #[tokio::test]
 async fn a_service_without_endpoints_points_to_where() {
     let mut app = app();
-    let view = app.envoy.value_mut().unwrap();
+    let view = app.opened().envoy.value_mut().unwrap();
     for r in &mut view.routes {
         if let envoy::PathAction::Forward(dests) = &mut r.route.action {
             dests[0].endpoints = Some((0, 0));
         }
     }
     app.focus = Focus::Detail;
-    app.routes_cursor = 0;
+    app.opened().routes_cursor = 0;
     row(
         &draw(&mut app, 180, 50),
         "istiod sent no endpoints for it: w tells in which clusters it runs",
@@ -3289,25 +3330,28 @@ async fn x_explains_what_is_in_sight() {
     let mut app = app();
     app.focus = Focus::Detail;
     app.detail_tab = LOGS_TAB;
-    app.logs_cursor = Some(3);
+    app.opened().logs_cursor = Some(3);
     row(&draw(&mut app, 180, 50), "x explain");
     press(&mut app, "x");
     assert_eq!(codes(&app), ["UH"]);
     press(&mut app, "\x1b");
-    assert_eq!((app.explain.open, app.logs_cursor), (false, Some(3)));
-    app.logs_cursor = Some(1);
+    assert_eq!(
+        (app.explain.open, app.opened().logs_cursor),
+        (false, Some(3))
+    );
+    app.opened().logs_cursor = Some(1);
     press(&mut app, "x");
     assert_eq!(codes(&app), ["via_upstream"]);
     press(&mut app, "\x1b");
-    app.logs_cursor = Some(3);
+    app.opened().logs_cursor = Some(3);
     press(&mut app, "\nx");
     assert_eq!(codes(&app), ["UH"]);
     press(&mut app, "\x1b");
-    assert!(app.request.is_some());
+    assert!(app.request().is_some());
     press(&mut app, "\x1b");
     // A route: one of its destinations has no healthy endpoint.
     press(&mut app, "1");
-    app.routes_cursor = 2;
+    app.opened().routes_cursor = 2;
     press(&mut app, "x");
     assert_eq!(codes(&app), ["UH"]);
     // On top of another view, and back to it.
@@ -3329,7 +3373,7 @@ async fn help_is_about_the_screen(#[values((80, 24), (120, 36), (180, 50))] (w, 
         row(&draw(&mut app, w, h), "? help");
     }
     app.detail_tab = LOGS_TAB;
-    app.logs_cursor = Some(3);
+    app.opened().logs_cursor = Some(3);
     press(&mut app, "?");
     let screen = draw(&mut app, w, h);
     row(&screen, "Help · Logs");
@@ -3341,14 +3385,14 @@ async fn help_is_about_the_screen(#[values((80, 24), (120, 36), (180, 50))] (w, 
     draw(&mut app, w, h);
     // Keys of what is under it do nothing.
     press(&mut app, "\nt");
-    assert!(app.help.is_some() && app.request.is_none());
+    assert!(app.help.is_some() && app.request().is_none());
     press(&mut app, "\x1b");
     assert_eq!(
         (
             app.help.is_some(),
             app.focus,
             app.detail_tab,
-            app.logs_cursor
+            app.opened().logs_cursor
         ),
         (false, Focus::Detail, LOGS_TAB, Some(3))
     );
@@ -3405,13 +3449,13 @@ async fn help_has_every_key_of_the_bottom_line() {
         app.detail_tab = tab;
         check(&mut app);
     }
-    app.pushed_cursor = 0;
+    app.opened().pushed_cursor = 0;
     press(&mut app, "\n");
     check(&mut app);
     press(&mut app, "\x1b1e");
     check(&mut app);
     press(&mut app, "e4");
-    app.logs_cursor = Some(3);
+    app.opened().logs_cursor = Some(3);
     press(&mut app, "\n");
     check(&mut app);
     press(&mut app, "\x1b1:simulate\n\n");
@@ -3433,7 +3477,7 @@ async fn help_has_every_key_of_the_bottom_line() {
     app.selected_resource = Some(app.resources[0].clone());
     check(&mut app);
     app.selected_resource = None;
-    app.selected_workload = None;
+    app.open = None;
     check(&mut app);
     // `gateway-routes` needs a gateway, and has no key of its own.
     let missing: Vec<_> = PAGES
@@ -3453,7 +3497,7 @@ fn app_on_access() -> App {
     };
     let mut app = app();
     app.workloads_list.select(Some(3));
-    app.selected_workload = Some(app.workloads[3].clone());
+    app.open = Some(OpenPod::new(app.workloads[3].clone()));
     app.focus = Focus::Detail;
     app.detail_tab = ACCESS_TAB;
     app.authz = Loaded::ready(
@@ -3484,7 +3528,7 @@ fn app_on_access() -> App {
 #[tokio::test]
 async fn access_tells_who_can_call(#[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16)) {
     let mut app = app_on_access();
-    app.access_cursor = 1;
+    app.opened().access_cursor = 1;
     let screen = draw(&mut app, w, h);
     // DENY first, then who gets in, then everyone else.
     row(&screen, "✗ anyone ");
@@ -3501,7 +3545,7 @@ async fn access_tells_who_can_call(#[values((80, 24), (120, 36), (180, 50))] (w,
     row(&text, "request  GET");
     row(&text, "used by productpage-v1");
     let mut at = |cursor: usize| {
-        app.access_cursor = cursor;
+        app.opened().access_cursor = cursor;
         copied(&mut app).1
     };
     row(&at(0), "refused, whatever the ALLOW policies say");
@@ -3509,11 +3553,11 @@ async fn access_tells_who_can_call(#[values((80, 24), (120, 36), (180, 50))] (w,
     row(&at(3), "no namespace shop in this cluster");
     row(&at(99), "refused: no ALLOW rule matches");
     // The policy, and back to the same row.
-    app.access_cursor = 0;
+    app.opened().access_cursor = 0;
     press(&mut app, "\n");
     row(&draw(&mut app, w, h), "AP no-admin");
     press(&mut app, "\x1b");
-    assert!(app.on_access_tab() && app.focus == Focus::Detail && app.access_cursor == 0);
+    assert!(app.on_access_tab() && app.focus == Focus::Detail && app.opened().access_cursor == 0);
     press(&mut app, "/shop\n");
     assert_eq!(app.access_report().unwrap().0.rows.len(), 1);
 }
@@ -3543,7 +3587,7 @@ async fn access_depends_on_what_the_pod_accepts() {
     row(&screen, "only mTLS is accepted (PA/default/pa)");
     row(&screen, "except on port 9090: mTLS is off");
     app.peer_auth = Loaded::ready("default", policy("DISABLE", json!({})));
-    app.access_cursor = 1;
+    app.opened().access_cursor = 1;
     let screen = draw(&mut app, 180, 50);
     row(&screen, "▲ mTLS is off (PA/default/pa)");
     row(&screen, "✗ default/bookinfo-productpage");
@@ -3560,7 +3604,7 @@ async fn access_depends_on_what_the_pod_accepts() {
         &draw(&mut app, 180, 50),
         "allowed: no ALLOW policy applies to this pod",
     );
-    app.selected_workload.as_mut().unwrap().has_sidecar = false;
+    app.opened().pod.has_sidecar = false;
     row(&draw(&mut app, 180, 50), "○ NOT ENFORCED");
 }
 

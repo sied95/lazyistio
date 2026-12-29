@@ -76,13 +76,23 @@ impl App {
     }
 
     pub fn on_xds_tab(&self) -> bool {
-        self.showing_tab(XDS_TAB) && self.open_pushed.is_none()
+        self.showing_tab(XDS_TAB) && !self.showing_pushed()
+    }
+
+    /// Whether a resource is open on top of the xDS tab.
+    pub fn showing_pushed(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.pushed.is_some())
+    }
+
+    /// Type chosen in the xDS tab; `None` for all.
+    pub fn pushed_kind(&self) -> Option<Kind> {
+        self.open.as_ref()?.pushed_kind
     }
 
     /// Resources of the xDS tab that pass the kind and the text filter.
     pub fn visible_pushed(&self) -> Vec<&Pushed> {
-        let all = self.envoy.value().into_iter().flat_map(|e| &e.pushed);
-        all.filter(|p| self.pushed_kind.is_none_or(|k| k == p.kind))
+        let all = self.envoy().into_iter().flat_map(|e| &e.pushed);
+        all.filter(|p| self.pushed_kind().is_none_or(|k| k == p.kind))
             .filter(|p| {
                 has_text(&p.name, &self.filters.pushed)
                     || has_text(&p.version, &self.filters.pushed)
@@ -92,7 +102,7 @@ impl App {
 
     /// `(kind, count)` of the kinds the proxy received.
     pub fn pushed_counts(&self) -> Vec<(Kind, usize)> {
-        let all = self.envoy.value().map_or(&[][..], |e| &e.pushed);
+        let all = self.envoy().map_or(&[][..], |e| &e.pushed);
         Kind::ALL
             .into_iter()
             .map(|kind| (kind, all.iter().filter(|p| p.kind == kind).count()))
@@ -106,20 +116,22 @@ impl App {
         options.extend(self.pushed_counts().iter().map(|(kind, _)| Some(*kind)));
         let current = options
             .iter()
-            .position(|k| *k == self.pushed_kind)
+            .position(|k| *k == self.pushed_kind())
             .unwrap_or(0);
         let next = (current as isize + delta).rem_euclid(options.len() as isize);
-        self.pushed_kind = options[next as usize];
-        self.pushed_cursor = 0;
+        if let Some(open) = &mut self.open {
+            open.pushed_kind = options[next as usize];
+            open.pushed_cursor = 0;
+        }
     }
 
     pub(super) fn open_pushed(&mut self) {
-        let open = self
-            .visible_pushed()
-            .get(self.pushed_cursor)
-            .map(|p| OpenPushed::new(p));
-        if open.is_some() {
-            self.open_pushed = open;
+        let at = self.open.as_ref().map_or(0, |open| open.pushed_cursor);
+        let chosen = self.visible_pushed().get(at).map(|p| OpenPushed::new(p));
+        if let Some(open) = &mut self.open
+            && chosen.is_some()
+        {
+            open.pushed = chosen;
             self.detail_scroll = 0;
         }
     }
@@ -129,21 +141,22 @@ impl App {
     /// and rejections show up.
     pub(super) fn follow_pushed(&mut self, chosen: Option<(Kind, String)>) {
         let same = |p: &Pushed, kind: Kind, name: &str| p.kind == kind && p.name == name;
-        let found = chosen
-            .filter(|_| self.pushed_cursor > 0)
-            .and_then(|(kind, name)| {
-                self.visible_pushed()
-                    .iter()
-                    .position(|p| same(p, kind, &name))
-            });
-        self.pushed_cursor = found.unwrap_or(0);
-        let Some(open) = &self.open_pushed else {
+        let at = self.open.as_ref().map_or(0, |open| open.pushed_cursor);
+        let found = chosen.filter(|_| at > 0).and_then(|(kind, name)| {
+            self.visible_pushed()
+                .iter()
+                .position(|p| same(p, kind, &name))
+        });
+        let Some(open) = &mut self.open else {
             return;
         };
-        let all = self.envoy.value().into_iter().flat_map(|e| &e.pushed);
+        open.pushed_cursor = found.unwrap_or(0);
+        let mut all = open.envoy.value().into_iter().flat_map(|e| &e.pushed);
         // Gone: what was open stays there to be read.
-        if let Some(fresh) = all.into_iter().find(|p| same(p, open.kind, &open.name)) {
-            self.open_pushed = Some(OpenPushed::new(fresh));
+        if let Some(pushed) = &mut open.pushed
+            && let Some(fresh) = all.find(|p| same(p, pushed.kind, &pushed.name))
+        {
+            *pushed = OpenPushed::new(fresh);
         }
     }
 

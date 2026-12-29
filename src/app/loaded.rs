@@ -51,7 +51,7 @@ impl<T> Default for Loaded<T> {
 
 impl<T> Loaded<T> {
     /// The ticket for reading it, unless it is already there or on its way.
-    pub(super) fn start(&mut self, of: &str) -> Option<Ticket> {
+    pub fn start(&mut self, of: &str) -> Option<Ticket> {
         let same = self.of.as_deref() == Some(of);
         if same && !self.expired {
             return None;

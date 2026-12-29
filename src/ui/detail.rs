@@ -282,8 +282,9 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
             foot: Vec::new(),
         });
     }
-    let w = app.selected_workload.as_ref()?;
-    if let Some(s) = &app.simulation {
+    let open = app.open.as_ref()?;
+    let w = &open.pod;
+    if let Some(s) = app.simulation() {
         return Some(DetailView {
             title: "Simulation".to_string(),
             facts: vec![format!(" {} ", w.name), String::new()],
@@ -295,7 +296,7 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
             foot: Vec::new(),
         });
     }
-    if let Some(request) = &app.request {
+    if let Some(request) = app.request() {
         let title = match &request.entry {
             Some(e) => format!(
                 "Request · {}",
@@ -312,11 +313,11 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
                 &LINE_TABS
             },
             tab: if request.entry.is_some() {
-                app.request_tab
+                open.request_tab
             } else {
                 0
             },
-            body: match app.request_tab {
+            body: match open.request_tab {
                 0 => request_body(request, home_namespace(app)),
                 _ => line_body(request),
             },
@@ -326,8 +327,9 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
         });
     }
     if let Some(open) = app
-        .open_pushed
+        .open
         .as_ref()
+        .and_then(|open| open.pushed.as_ref())
         .filter(|_| app.detail_tab == XDS_TAB)
     {
         return Some(DetailView {
@@ -362,20 +364,20 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
     }
     let (ns, sa) = (&w.namespace, &w.service_account);
     let version = w.proxy_version.as_deref().unwrap_or("-");
-    let routes = app.showing_inbound() || (app.showing_routes() && app.envoy.value().is_some());
+    let routes = app.showing_inbound() || (app.showing_routes() && app.envoy().is_some());
     let (head, body, cursor, foot) = if routes {
         routes_view(app, max)
     } else if app.on_access_tab() {
         access_view(app, max)
-    } else if app.on_xds_tab() && app.envoy.value().is_some() {
+    } else if app.on_xds_tab() && app.envoy().is_some() {
         xds_view(app, max, unix_now())
     } else {
         let line = app
             .log_cursor()
-            .filter(|_| app.showing_logs() && app.logs.error().is_none());
+            .filter(|_| app.showing_logs() && open.logs.error().is_none());
         let cursor = line.map(|i| i..i + 1);
         let head = match app.showing_logs() {
-            true => vec![logs_head(app)],
+            true => vec![logs_head(open)],
             false => Vec::new(),
         };
         (head, detail_body(app, max), cursor, Vec::new())
@@ -467,7 +469,7 @@ pub(super) fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(cursor) = cursor {
         // On the newest log line, stay at the end (legend included);
         // otherwise scroll just enough to keep the cursor on screen.
-        app.detail_scroll = if app.showing_logs() && app.logs_cursor.is_none() {
+        app.detail_scroll = if app.showing_logs() && app.follows_the_log() {
             max_scroll as u16
         } else {
             let first = cursor.end.saturating_sub(visible);
@@ -529,16 +531,16 @@ pub(super) fn detail_body(app: &App, max: usize) -> Vec<Line<'static>> {
 
 /// Why the Envoy configuration on screen is an old one, if it is.
 pub(super) fn stale_config(app: &App) -> Option<&str> {
-    let covered = app.covered() || app.selected_resource.is_some() || app.request.is_some();
+    let covered = app.covered() || app.selected_resource.is_some() || app.request().is_some();
     let from_envoy =
-        app.simulation.is_some() || matches!(app.detail_tab, 0..=2 | MTLS_TAB | XDS_TAB);
-    let error = app.envoy.error()?;
-    (from_envoy && !covered && app.envoy.value().is_some()).then_some(error)
+        app.simulation().is_some() || matches!(app.detail_tab, 0..=2 | MTLS_TAB | XDS_TAB);
+    let error = app.envoy_error()?;
+    (from_envoy && !covered && app.envoy().is_some()).then_some(error)
 }
 
 /// What to show while there is no config_dump: the error or a loading line.
 pub(super) fn config_dump_pending(app: &App) -> Vec<Line<'static>> {
-    match app.envoy.error() {
+    match app.envoy_error() {
         Some(err) => vec![
             Line::from(fg("✗ unable to read the Envoy configuration", theme::RED)),
             hint(format!("  {err}")),

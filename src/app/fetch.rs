@@ -110,18 +110,18 @@ impl App {
         self.sync_from_istioctl = false;
         // What it said may no longer hold. It is slow: only if it was asked for.
         self.analysis.due = self.analyze.expire();
-        self.logs.clear();
-        self.log_level.expire();
         self.authz.clear();
         self.peer_auth.clear();
-        self.inbound.expire();
         if self.istiod.open {
             self.spawn_istiod_fetch();
         }
         self.spawn_diagnosis();
-        if self.selected_workload.is_some() {
+        if let Some(open) = &mut self.open {
+            open.logs.clear();
+            open.log_level.expire();
+            open.inbound.expire();
             // The current config stays on screen until the new one lands.
-            self.envoy.expire();
+            open.envoy.expire();
             self.spawn_config_dump_fetch();
         }
     }
@@ -227,7 +227,10 @@ impl App {
     }
 
     pub(super) fn spawn_diagnosis(&mut self) {
-        let (Some(request), Some(w)) = (&mut self.request, &self.selected_workload) else {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let (Some(request), w) = (&mut open.request, &open.pod) else {
             return;
         };
         let Some(entry) = request.entry.clone() else {
@@ -288,13 +291,13 @@ impl App {
     }
 
     pub(super) fn spawn_config_dump_fetch(&mut self) {
-        let Some(w) = &self.selected_workload else {
+        let Some(open) = &mut self.open else {
             return;
         };
-        let (namespace, pod) = (w.namespace.clone(), w.name.clone());
-        let Some(ticket) = self.envoy.start(&format!("{namespace}/{pod}")) else {
+        let Some(ticket) = open.envoy.start(&open.key()) else {
             return;
         };
+        let (namespace, pod) = (open.pod.namespace.clone(), open.pod.name.clone());
         let client = self.client.clone();
         let port = self.profile.envoy_admin_port;
         let command = self.proxy_config_command("all", &namespace, &pod);
@@ -337,16 +340,14 @@ impl App {
     }
 
     pub(super) fn spawn_logs_fetch(&mut self) {
-        let Some(w) = &self.selected_workload else {
+        let Some(open) = &mut self.open else {
             return;
         };
-        let key = format!("{}/{}", w.namespace, w.name);
-        let Some(ticket) = self.logs.start(&key) else {
+        let Some(ticket) = open.logs.start(&open.key()) else {
             return;
         };
         let client = self.client.clone();
-        let namespace = w.namespace.clone();
-        let pod = w.name.clone();
+        let (namespace, pod) = (open.pod.namespace.clone(), open.pod.name.clone());
         let tail = self.profile.log_lines;
         let command = format!("kubectl logs {pod} -n {namespace} -c istio-proxy --tail={tail}");
         self.spawn_logged(
@@ -358,15 +359,14 @@ impl App {
     }
 
     fn spawn_log_level_fetch(&mut self) {
-        let Some(w) = &self.selected_workload else {
+        let Some(open) = &mut self.open else {
             return;
         };
-        let key = format!("{}/{}", w.namespace, w.name);
-        let Some(ticket) = self.log_level.start(&key) else {
+        let Some(ticket) = open.log_level.start(&open.key()) else {
             return;
         };
         let client = self.client.clone();
-        let (namespace, pod) = (w.namespace.clone(), w.name.clone());
+        let (namespace, pod) = (open.pod.namespace.clone(), open.pod.name.clone());
         let port = self.profile.envoy_admin_port;
         let command = format!("istioctl proxy-config log {pod}.{namespace}");
         self.spawn_logged(
@@ -378,13 +378,13 @@ impl App {
     }
 
     pub(super) fn spawn_inbound_fetch(&mut self) {
-        let Some(w) = self.selected_workload.clone() else {
+        let Some(open) = &mut self.open else {
             return;
         };
-        let key = format!("{}/{}", w.namespace, w.name);
-        let Some(ticket) = self.inbound.start(&key) else {
+        let Some(ticket) = open.inbound.start(&open.key()) else {
             return;
         };
+        let w = open.pod.clone();
         let client = self.client.clone();
         let places = self.profile.route_namespaces(&w.namespace);
         let port = self.profile.envoy_admin_port;
@@ -401,7 +401,7 @@ impl App {
     }
 
     pub(super) fn spawn_authz_fetch(&mut self) {
-        let Some(ns) = self.selected_workload.as_ref().map(|w| w.namespace.clone()) else {
+        let Some(ns) = self.pod().map(|w| w.namespace.clone()) else {
             return;
         };
         let Some(ticket) = self.authz.start(&ns) else {
@@ -422,7 +422,7 @@ impl App {
     }
 
     pub(super) fn spawn_peer_auth_fetch(&mut self) {
-        let ns = self.selected_workload.as_ref().map(|w| w.namespace.clone());
+        let ns = self.pod().map(|w| w.namespace.clone());
         let Some(ns) = ns else {
             return;
         };

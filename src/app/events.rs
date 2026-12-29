@@ -1,7 +1,7 @@
 //! Takes in what the background tasks send.
 
 use super::loaded::Ticket;
-use super::{App, ClusterState, RegistryReading};
+use super::{App, ClusterState, OpenPod, RegistryReading};
 use crate::commands::Outcome;
 use crate::config::Detected;
 use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo};
@@ -154,8 +154,9 @@ impl App {
 
     #[cfg(test)]
     pub fn read_envoy(&mut self, answer: anyhow::Result<EnvoyView>) {
-        self.envoy.expire();
-        let ticket = self.envoy.start("test").unwrap();
+        let envoy = &mut self.opened().envoy;
+        envoy.expire();
+        let ticket = envoy.start("test").unwrap();
         self.receive_envoy(ticket, answer);
     }
 
@@ -164,32 +165,33 @@ impl App {
         let same = |a: &RouteRow, b: &RouteRow| {
             (&a.config, &a.vhost, &a.route.match_) == (&b.config, &b.vhost, &b.route.match_)
         };
+        let at = |cursor: fn(&OpenPod) -> usize| self.open.as_ref().map_or(0, cursor);
         let chosen = self
             .visible_routes()
-            .get(self.routes_cursor)
+            .get(at(|open| open.routes_cursor))
             .copied()
             .cloned();
         let pushed = self
             .visible_pushed()
-            .get(self.pushed_cursor)
+            .get(at(|open| open.pushed_cursor))
             .map(|p| (p.kind, p.name.clone()));
         let failed = answer.is_err();
-        if !self.envoy.receive_or_keep(ticket, answer) || failed {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !open.envoy.receive_or_keep(ticket, answer) || failed {
             return;
         }
         let rows = self.visible_routes();
         // Start on the first route someone configured: the rest are defaults.
-        self.routes_cursor = match chosen {
+        let start = match chosen {
             Some(chosen) => rows.iter().position(|r| same(r, &chosen)),
             None => {
                 let configured = |r: &&&RouteRow| r.route.virtual_service.is_some();
                 // Istio repeats VirtualServices on port 80, where the service
                 // may not exist: prefer one that leads somewhere.
-                let has = |cluster: &str| {
-                    self.envoy
-                        .value()
-                        .is_some_and(|e| e.missing(cluster).is_none())
-                };
+                let has =
+                    |cluster: &str| self.envoy().is_some_and(|e| e.missing(cluster).is_none());
                 let leads = |r: &&RouteRow| destinations(&r.route).iter().any(|d| has(&d.cluster));
                 rows.iter()
                     .position(|r| configured(&r) && leads(r))
@@ -197,6 +199,9 @@ impl App {
             }
         }
         .unwrap_or(0);
+        if let Some(open) = &mut self.open {
+            open.routes_cursor = start;
+        }
         self.follow_pushed(pushed);
         // Its health comes from here, whatever the side.
         self.resolve_simulation();
@@ -300,15 +305,22 @@ impl App {
                 self.analyze.receive(ticket, sorted);
             }
             AppEvent::LogLevel(ticket, result) => {
-                self.log_level.receive(ticket, result);
+                if let Some(open) = &mut self.open {
+                    open.log_level.receive(ticket, result);
+                }
             }
             AppEvent::Logs(ticket, result) => {
-                if self.logs.receive(ticket, result) {
-                    self.logs_cursor = None;
+                if let Some(open) = &mut self.open
+                    && open.logs.receive(ticket, result)
+                {
+                    open.logs_cursor = None;
                 }
             }
             AppEvent::Inbound(ticket, result) => {
-                if self.inbound.receive(ticket, result) && self.simulating_gateway() {
+                if let Some(open) = &mut self.open
+                    && open.inbound.receive(ticket, result)
+                    && self.simulating_gateway()
+                {
                     self.resolve_simulation();
                 }
             }
@@ -318,7 +330,12 @@ impl App {
             AppEvent::Registry(result) => self.set_registry(result),
             AppEvent::ControlPlane(result) => self.set_control_plane(result),
             AppEvent::Diagnosed { id, diagnosis } => {
-                if let Some(request) = self.request.as_mut().filter(|r| r.id == id) {
+                if let Some(request) = self
+                    .open
+                    .as_mut()
+                    .and_then(|open| open.request.as_mut())
+                    .filter(|r| r.id == id)
+                {
                     request.diagnosis = Some(diagnosis);
                 }
             }

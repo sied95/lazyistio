@@ -203,10 +203,10 @@ impl App {
     /// Ask for a request to simulate, starting from the last one, or from one
     /// that takes the selected route.
     pub(super) fn ask_request(&mut self) {
-        let text = match &self.simulation {
+        let text = match self.simulation() {
             Some(s) => s.text.clone(),
             None if self.on_routes_tab() => {
-                let home = self.selected_workload.as_ref().map_or("", |w| &w.namespace);
+                let home = self.pod().map_or("", |w| &w.namespace);
                 let (rows, at) = self.table_rows();
                 rows.get(at)
                     .filter(|r| r.problem.is_none() && !envoy::is_catch_all(&r.route.vhost))
@@ -226,10 +226,13 @@ impl App {
         let request = Request::parse(text)?;
         // From the side of Routes on screen; the same one when edited.
         let through_gateway = self
-            .simulation
-            .as_ref()
+            .simulation()
             .map_or(self.show_inbound, |s| s.through_gateway);
-        self.simulation = Some(Simulation {
+        let Some(open) = &mut self.open else {
+            return Err("open a workload first (:pods)".to_string());
+        };
+        open.request = None;
+        open.simulation = Some(Simulation {
             id: 0,
             text: text.trim().to_string(),
             request,
@@ -239,7 +242,6 @@ impl App {
         });
         self.selected_resource = None;
         self.uncover();
-        self.request = None;
         self.detail_scroll = 0;
         self.focus = Focus::Detail;
         self.resolve_simulation();
@@ -248,11 +250,15 @@ impl App {
 
     /// Simulate the same request from the other side.
     pub(super) fn switch_simulation(&mut self) {
-        if let Some(s) = &mut self.simulation {
+        if let Some(s) = self.simulation_mut() {
             s.through_gateway = !s.through_gateway;
             self.detail_scroll = 0;
             self.resolve_simulation();
         }
+    }
+
+    fn simulation_mut(&mut self) -> Option<&mut Simulation> {
+        self.open.as_mut()?.simulation.as_mut()
     }
 
     #[cfg(test)]
@@ -262,31 +268,27 @@ impl App {
 
     /// Whether the simulation is what the detail view is showing.
     pub fn simulating(&self) -> bool {
-        self.simulation.is_some() && !self.covered() && self.selected_resource.is_none()
+        self.simulation().is_some() && !self.covered() && self.selected_resource.is_none()
     }
 
     pub(super) fn simulating_gateway(&self) -> bool {
-        self.simulation.as_ref().is_some_and(|s| s.through_gateway)
+        self.simulation().is_some_and(|s| s.through_gateway)
     }
 
     /// Follow the request with the routes at hand, then ask for what it meets
     /// at the destination. Called again when newer routes arrive.
     pub(super) fn resolve_simulation(&mut self) {
-        let Some(s) = &self.simulation else {
+        let Some(s) = self.simulation() else {
             return;
         };
-        let own = self.envoy.value().map_or(&[][..], |e| &e.routes);
-        let home = self
-            .selected_workload
-            .as_ref()
-            .map_or(String::new(), |w| w.namespace.clone());
+        let own = self.envoy().map_or(&[][..], |e| &e.routes);
+        let home = self.pod().map_or(String::new(), |w| w.namespace.clone());
         let route = if s.through_gateway {
             let entrance = self
-                .inbound
-                .value()
+                .inbound()
                 .and_then(|found| self.through_east_west(found, &s.request, &home));
             entrance.or_else(|| {
-                self.inbound.value().map(|found| {
+                self.inbound().map(|found| {
                     let tried = found
                         .gateway_routes
                         .iter()
@@ -300,11 +302,10 @@ impl App {
                 })
             })
         } else {
-            self.envoy
-                .value()
+            self.envoy()
                 .map(|e| SimulatedRoute::new(simulate::resolve_outbound(e, &s.request, &home)))
         };
-        if let Some(s) = &mut self.simulation {
+        if let Some(s) = self.simulation_mut() {
             s.route = route;
             s.evidence = None;
         }
@@ -325,7 +326,7 @@ impl App {
             .services
             .iter()
             .map(|s| format!("{s}.{home}.svc.cluster.local"));
-        let view = self.envoy.value()?;
+        let view = self.envoy()?;
         let known = view
             .clusters
             .iter()
@@ -370,7 +371,7 @@ impl App {
     fn spawn_simulation_evidence(&mut self) {
         self.request_id += 1;
         let id = self.request_id;
-        let Some(s) = &mut self.simulation else {
+        let Some(s) = self.open.as_mut().and_then(|open| open.simulation.as_mut()) else {
             return;
         };
         s.id = id;
@@ -427,7 +428,7 @@ impl App {
     }
 
     pub(super) fn set_simulation_evidence(&mut self, id: u64, evidence: SimulationEvidence) {
-        if let Some(s) = self.simulation.as_mut().filter(|s| s.id == id) {
+        if let Some(s) = self.simulation_mut().filter(|s| s.id == id) {
             s.evidence = Some(evidence);
         }
     }
@@ -435,7 +436,7 @@ impl App {
     /// The `Sidecar` resource in effect for the open workload, among the ones of
     /// its namespace, and what its egress says about the host of a request.
     pub fn egress_of(&self, request: &Request) -> Option<(String, Egress)> {
-        let w = self.selected_workload.as_ref()?;
+        let w = self.pod()?;
         let all = self
             .resources
             .iter()
@@ -487,8 +488,7 @@ impl App {
         let Some(service) = diagnose::kubernetes_service(cluster) else {
             // A ServiceEntry can also describe workloads of the mesh.
             let tls = self
-                .envoy
-                .value()
+                .envoy()
                 .into_iter()
                 .flat_map(|e| &e.outbound_tls)
                 .find(|(name, _)| name == cluster);
@@ -511,7 +511,7 @@ impl App {
             },
             Some(Ok(pod)) => self.as_peer(pod),
             Some(Err(e)) => return Reach::Unknown(e.clone()),
-            None => match &self.selected_workload {
+            None => match self.pod() {
                 Some(w) => self.as_peer(w),
                 None => return Reach::Loading,
             },
@@ -519,8 +519,7 @@ impl App {
         // The addresses Envoy has for the cluster tell which pods of the
         // Service are in it: a subset leaves some out.
         let endpoints: Vec<_> = self
-            .envoy
-            .value()
+            .envoy()
             .into_iter()
             .flat_map(|e| &e.endpoints)
             .filter(|e| e.cluster == cluster)

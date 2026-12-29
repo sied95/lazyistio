@@ -151,12 +151,12 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
             text,
         })
     };
-    if let Some(s) = &app.simulation {
+    if let Some(s) = app.simulation() {
         s.route.as_ref()?;
         return copy("simulation", plain(&simulation_body(app, s)));
     }
-    if let Some(request) = &app.request {
-        if app.request_tab != 0 || request.entry.is_none() {
+    if let Some(request) = app.request() {
+        if app.open.as_ref()?.request_tab != 0 || request.entry.is_none() {
             return copy("log line", request.line.clone());
         }
         request.diagnosis.as_ref()?;
@@ -172,7 +172,7 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
             app.log_lines().get(app.log_cursor()?)?.to_string(),
         );
     }
-    app.selected_workload.as_ref()?;
+    app.pod()?;
     if app.on_routes_tab() {
         let (rows, at) = app.table_rows();
         let item = rows.get(at)?;
@@ -184,17 +184,22 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
     }
     if app.on_access_tab() {
         let (report, _) = app.access_report()?;
-        let at = app.access_cursor.min(report.rows.len().checked_sub(1)?);
+        let at = app
+            .open
+            .as_ref()?
+            .access_cursor
+            .min(report.rows.len().checked_sub(1)?);
         return copy("access rule", plain(&access_lines(app, &report, at)));
     }
     if app.on_xds_tab() {
         let pushed = app.visible_pushed();
-        let p = pushed.get(app.pushed_cursor)?;
+        let p = pushed.get(app.open.as_ref()?.pushed_cursor)?;
         return copy("resource status", plain(&pushed_lines(p, unix_now(), true)));
     }
     if let Some(open) = app
-        .open_pushed
+        .open
         .as_ref()
+        .and_then(|open| open.pushed.as_ref())
         .filter(|_| app.detail_tab == XDS_TAB)
     {
         return copy(
@@ -204,11 +209,11 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
     }
     // Only what is loaded: not a loading or an error message.
     let (what, loaded) = match app.detail_tab {
-        1 => ("clusters", app.envoy.value().is_some()),
-        2 => ("endpoints", app.envoy.value().is_some()),
+        1 => ("clusters", app.envoy().is_some()),
+        2 => ("endpoints", app.envoy().is_some()),
         _ => (
             "mTLS report",
-            app.envoy.value().is_some() && app.peer_auth.value().is_some(),
+            app.envoy().is_some() && app.peer_auth.value().is_some(),
         ),
     };
     // Wide enough for nothing to be cut.

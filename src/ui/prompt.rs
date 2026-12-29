@@ -184,7 +184,7 @@ pub(super) fn hints(app: &mut App) -> Vec<(String, String)> {
         keys.push(("esc", "close"));
     } else if app.selected_resource.is_some() {
         keys.extend([("1-2", "tabs"), ("esc", "close")]);
-    } else if let Some(s) = &app.simulation {
+    } else if let Some(s) = app.simulation() {
         let other = if s.through_gateway {
             "from workload"
         } else {
@@ -197,7 +197,7 @@ pub(super) fn hints(app: &mut App) -> Vec<(String, String)> {
             ("x", "explain"),
             ("esc", "close"),
         ]);
-    } else if let Some(request) = &app.request {
+    } else if let Some(request) = app.request() {
         let blamed = request.diagnosis.as_ref().and_then(|d| d.resource.as_ref());
         if let Some(r) = blamed.filter(|_| app.focus == Focus::Detail) {
             let tag = kind_tag(r["kind"].as_str().unwrap_or("")).0;
@@ -208,9 +208,9 @@ pub(super) fn hints(app: &mut App) -> Vec<(String, String)> {
             keys.extend([("1-2", "tabs"), ("x", "explain")]);
         }
         keys.push(("esc", "back"));
-    } else if app.detail_tab == XDS_TAB && app.open_pushed.is_some() {
+    } else if app.detail_tab == XDS_TAB && app.showing_pushed() {
         keys.push(("esc", "back"));
-    } else if app.selected_workload.is_some() {
+    } else if app.open.is_some() {
         if app.focus == Focus::Detail && app.on_access_tab() {
             keys.push(("enter", "policy"));
         }

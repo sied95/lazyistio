@@ -125,11 +125,11 @@ fn entry(app: &App, t: &Topic) -> Lines {
 
 /// The requests with this code in the log of the open workload.
 fn here(app: &App, t: &Topic) -> Lines {
-    let Some(w) = app
-        .selected_workload
-        .as_ref()
-        .filter(|_| app.logs.value().is_some())
-    else {
+    let Some(w) = app.pod().filter(|_| {
+        app.open
+            .as_ref()
+            .is_some_and(|open| open.logs.value().is_some())
+    }) else {
         return Vec::new();
     };
     let requests = app.requests();

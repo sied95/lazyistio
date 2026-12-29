@@ -1,6 +1,6 @@
 //! Opening and closing what the detail view shows.
 
-use super::{App, Focus, OpenRequest, OpenedFrom, XDS_TAB};
+use super::{App, Focus, OpenPod, OpenRequest, OpenedFrom, XDS_TAB};
 use crate::k8s::IstioResource;
 use crate::mesh::observability;
 
@@ -13,25 +13,12 @@ impl App {
         let Some(w) = filtered.get(idx) else {
             return;
         };
-        self.selected_workload = Some((*w).clone());
+        self.open = Some(OpenPod::new((*w).clone()));
         self.selected_resource = None;
         self.uncover();
-        self.envoy.clear();
-        self.routes_cursor = 0;
-        self.inbound_cursor = 0;
-        self.inbound.clear();
         self.filters.routes.clear();
         self.filters.pushed.clear();
-        self.pushed_cursor = 0;
-        self.pushed_kind = None;
-        self.open_pushed = None;
-        self.logs.clear();
-        self.log_level.clear();
-        self.logs_cursor = None;
-        self.request = None;
-        self.simulation = None;
         self.filters.logs.clear();
-        self.access_cursor = 0;
         self.filters.access.clear();
         self.detail_scroll = 0;
         self.focus = Focus::Detail;
@@ -61,7 +48,7 @@ impl App {
                 Some(OpenedFrom::Analysis) => self.analysis.open = true,
                 Some(OpenedFrom::Access) => {}
                 // Opened from a request: that is where to go back to.
-                None if self.request.is_some() => {}
+                None if self.request().is_some() => {}
                 None => self.focus = Focus::Resources,
             }
         }
@@ -76,9 +63,12 @@ impl App {
             return;
         };
         let entry = observability::parse_access_log(&line);
-        self.request_tab = if entry.is_some() { 0 } else { 1 };
         self.detail_scroll = 0;
-        self.request = Some(OpenRequest {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.request_tab = if entry.is_some() { 0 } else { 1 };
+        open.request = Some(OpenRequest {
             id: 0,
             line,
             entry,
@@ -89,8 +79,7 @@ impl App {
 
     pub fn open_blamed_resource(&mut self) {
         let blamed = self
-            .request
-            .as_ref()
+            .request()
             .and_then(|r| r.diagnosis.as_ref()?.resource.clone());
         if let Some(manifest) = blamed {
             self.selected_resource = Some(IstioResource::from_manifest(manifest));
@@ -127,22 +116,28 @@ impl App {
             self.detail_scroll = 0;
             return true;
         }
-        if self.close_resource()
-            || self.request.take().is_some()
-            || self.simulation.take().is_some()
-        {
+        if self.close_resource() {
             return true;
         }
-        if self.detail_tab == XDS_TAB && self.open_pushed.take().is_some() {
-            self.detail_scroll = 0;
-            return true;
+        if let Some(open) = &mut self.open {
+            if open.request.take().is_some() || open.simulation.take().is_some() {
+                return true;
+            }
+            if self.detail_tab == XDS_TAB && open.pushed.take().is_some() {
+                self.detail_scroll = 0;
+                return true;
+            }
         }
         if self.filter_mut().is_some_and(|f| !f.is_empty()) {
             self.set_filter(String::new());
             return true;
         }
-        if self.focus == Focus::Detail && self.on_xds_tab() && self.pushed_kind.take().is_some() {
-            self.pushed_cursor = 0;
+        if self.focus == Focus::Detail
+            && self.on_xds_tab()
+            && let Some(open) = &mut self.open
+            && open.pushed_kind.take().is_some()
+        {
+            open.pushed_cursor = 0;
             return true;
         }
         self.focus == Focus::Resources && self.show_kind(None)

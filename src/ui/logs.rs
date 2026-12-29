@@ -3,8 +3,8 @@
 use super::detail::home_namespace;
 use super::text::{bold, cell, error_line, fg, hint, truncate};
 use super::theme;
-use crate::app::App;
 use crate::app::State;
+use crate::app::{App, OpenPod};
 use crate::mesh::envoy;
 use crate::mesh::proxy_log::{self, AccessLogging, Severity};
 use crate::mesh::{explain, observability};
@@ -12,8 +12,8 @@ use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
 /// How much the proxy writes, and whether requests are part of it.
-pub(super) fn logs_head(app: &App) -> Line<'static> {
-    let mut spans = match app.log_level.state() {
+pub(super) fn logs_head(open: &OpenPod) -> Line<'static> {
+    let mut spans = match open.log_level.state() {
         State::Ready(level) | State::Outdated(level, _) => {
             let color = match level.main.as_str() {
                 "debug" | "trace" => theme::YELLOW,
@@ -31,7 +31,7 @@ pub(super) fn logs_head(app: &App) -> Line<'static> {
         State::Failed(_) => vec![fg("level unknown", theme::GRAY)],
         State::Idle | State::Loading => vec![fg("level …", theme::GRAY)],
     };
-    if let Some(envoy) = app.envoy.value() {
+    if let Some(envoy) = open.envoy.value() {
         spans.push(fg(" · access log ", theme::GRAY));
         spans.push(match &envoy.access_logging {
             AccessLogging::On => Span::raw("on"),
@@ -50,7 +50,7 @@ pub(super) fn logs_head(app: &App) -> Line<'static> {
 /// What to say when there is no request in the log.
 fn no_requests(app: &App) -> Vec<Line<'static>> {
     let enable = "to enable it mesh-wide: meshConfig.accessLogFile=/dev/stdout";
-    match app.envoy.value().map(|e| &e.access_logging) {
+    match app.envoy().map(|e| &e.access_logging) {
         None => vec![
             hint("no requests logged: access logging may be disabled."),
             hint(enable),
@@ -98,7 +98,10 @@ fn entry_row(entry: &proxy_log::Entry, max: usize) -> Line<'static> {
 }
 
 pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
-    let logs = match app.logs.state() {
+    let Some(open) = &app.open else {
+        return Vec::new();
+    };
+    let logs = match open.logs.state() {
         State::Ready(logs) | State::Outdated(logs, _) => logs,
         State::Failed(error) => return vec![error_line(error)],
         State::Idle | State::Loading => return vec![hint("loading istio-proxy logs…")],

@@ -45,7 +45,7 @@ impl App {
 
     fn host_in_sight(&self) -> Option<String> {
         if self.simulating() {
-            return self.simulation.as_ref().map(|s| s.request.host.clone());
+            return self.simulation().map(|s| s.request.host.clone());
         }
         if !self.on_routes_tab() {
             return None;

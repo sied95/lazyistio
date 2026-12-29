@@ -16,17 +16,17 @@ pub(super) fn unix_now() -> i64 {
 }
 
 pub(super) fn mtls_body(app: &App, now: i64) -> Vec<Line<'static>> {
-    let Some(w) = &app.selected_workload else {
+    let Some(w) = app.pod() else {
         return Vec::new();
     };
     let mut text = vec![heading("Certificates")];
-    match app.envoy.value() {
+    match app.envoy() {
         None => text.extend(config_dump_pending(app)),
         Some(envoy) => push_certificates(&mut text, w, &envoy.secrets, now),
     }
     text.extend([Line::default(), heading("Inbound connections")]);
     push_accepts(&mut text, app, w);
-    if let Some(envoy) = app.envoy.value() {
+    if let Some(envoy) = app.envoy() {
         text.extend([Line::default(), heading("Outbound connections")]);
         push_outbound(&mut text, home_namespace(app), &envoy.outbound_tls);
     }
