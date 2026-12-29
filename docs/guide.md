@@ -117,7 +117,8 @@ The focused panel grows when its list does not fit.
 - `2` **Clusters** — Envoy clusters, type and load-balancing policy.
 - `3` **Endpoints** — EDS endpoints with health status.
 - `4` **Logs** — recent `istio-proxy` log, one row per request, plus the
-  meaning of the response flags that showed up. `Enter` on a line opens the
+  meaning of the response flags that showed up. On top, the level of the proxy
+  and whether access logging is on, from the Envoy config. `Enter` on a line opens the
   request view below.
 - `5` **Access** — who can call this pod: one row for each caller that its
   AuthorizationPolicies name (workload, namespace, IP, JWT), with the requests

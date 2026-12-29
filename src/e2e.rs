@@ -283,6 +283,57 @@ async fn a_real_503_is_followed_to_its_cause() {
     .await;
 }
 
+/// The log of the proxy of `details`, back to how it was when dropped.
+struct ProxyLog(String);
+
+impl ProxyLog {
+    fn set_level(&self, level: &str) {
+        let path = format!("logging?level={level}");
+        let request = ["pilot-agent", "request", "POST", &path];
+        let exec = ["exec", &self.0, "-c", "istio-proxy", "--"];
+        kubectl(&[&exec[..], &request[..]].concat());
+    }
+
+    fn without_requests(&self) {
+        let off = r#"{"spec": {"selector": {"matchLabels": {"app": "details"}},
+            "accessLogging": [{"providers": [{"name": "envoy"}], "disabled": true}]},
+            "apiVersion": "telemetry.istio.io/v1", "kind": "Telemetry",
+            "metadata": {"name": "e2e-no-requests", "namespace": "default"}}"#;
+        let path = std::env::temp_dir().join("lazyistio-e2e-telemetry.json");
+        std::fs::write(&path, off).unwrap();
+        kubectl(&["apply", "-f", path.to_str().unwrap()]);
+    }
+}
+
+impl Drop for ProxyLog {
+    fn drop(&mut self) {
+        self.set_level("warning");
+        let telemetry = "telemetries.telemetry.istio.io/e2e-no-requests";
+        kubectl(&["delete", telemetry, "--ignore-not-found"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the lab"]
+async fn the_level_of_the_proxy_and_its_access_log_are_told() {
+    let log = ProxyLog(pod_of("details"));
+    let mut app = Lazyistio::on("details").await;
+    app.press(":logs\n");
+    app.see(&["level warning · access log on"]).await;
+    log.set_level("debug");
+    log.without_requests();
+    let start = Instant::now();
+    // istiod takes a moment to send it.
+    while !app.screen().contains("level debug · access log off") {
+        assert!(start.elapsed() < PATIENCE, "{}", app.screen());
+        app.press("r");
+        for _ in 0..20 {
+            app.screen();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the lab"]
 async fn the_simulation_agrees_with_real_requests() {

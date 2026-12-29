@@ -38,6 +38,7 @@ use crate::mesh::diagnose::Diagnosis;
 use crate::mesh::envoy::EnvoyView;
 use crate::mesh::inbound::Inbound;
 use crate::mesh::observability::AccessLog;
+use crate::mesh::proxy_log::Level;
 use crate::mesh::pushed::Kind;
 use crate::mesh::xds::ProxyStatus;
 use anyhow::Result;
@@ -216,6 +217,8 @@ pub struct App {
     pub analyze: Loaded<Vec<AnalyzeMessage>>,
     /// Recent log lines of the sidecar.
     pub logs: Loaded<String>,
+    /// How much that sidecar writes in it.
+    pub log_level: Loaded<Level>,
     /// Selected log line; `None` follows the newest one.
     pub logs_cursor: Option<usize>,
     /// The log line open in the detail view, on top of the Logs tab.
@@ -309,6 +312,7 @@ impl App {
             inbound: Loaded::default(),
             analyze: Loaded::default(),
             logs: Loaded::default(),
+            log_level: Loaded::default(),
             logs_cursor: None,
             request: None,
             simulation: None,

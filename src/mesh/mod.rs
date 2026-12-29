@@ -14,6 +14,7 @@ pub mod istio;
 pub mod istiod;
 pub mod mtls;
 pub mod observability;
+pub mod proxy_log;
 pub mod pushed;
 pub mod registry;
 pub mod sidecar;

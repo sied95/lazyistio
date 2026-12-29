@@ -115,6 +115,7 @@ Addresses behind each destination, with the health istiod reported. Endpoints ej
 # logs | Logs
 Recent requests in the log of the sidecar, the newest at the bottom: time (UTC), request, status, code, duration and destination. Below, what the codes mean.
 Both sides show up: requests this pod made and requests it received.
+The other lines are from Envoy and the Istio agent, and have a level. The line on top is the level Envoy has now, and whether requests are logged at all: the two are set apart.
 ## Keys
 - ↑↓ | choose a request
 - enter | diagnose it: what failed, and which resource is behind it

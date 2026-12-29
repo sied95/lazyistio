@@ -104,7 +104,7 @@ fn log_fields(line: &str) -> Option<Vec<&str>> {
 }
 
 /// `2026-12-24T17:41:02.113Z` -> `17:41:02`.
-fn clock(timestamp: &str) -> String {
+pub(super) fn clock(timestamp: &str) -> String {
     let time = timestamp.split_once('T').map_or(timestamp, |(_, t)| t);
     time.split(['.', 'Z']).next().unwrap_or(time).to_string()
 }

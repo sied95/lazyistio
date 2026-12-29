@@ -27,6 +27,7 @@ impl App {
         self.pushed_kind = None;
         self.open_pushed = None;
         self.logs.clear();
+        self.log_level.clear();
         self.logs_cursor = None;
         self.request = None;
         self.simulation = None;

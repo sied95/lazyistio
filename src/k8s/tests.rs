@@ -14,7 +14,7 @@ use super::namespaces::{
 use super::pods::{
     highlight_missing_sidecar, pod_facts, proxy_version_from_image, watch_pods, workload_from_pod,
 };
-use super::proxy::http_get_over;
+use super::proxy::http_over;
 use super::resources::{fetch_authorization_policies, fetch_istio_resources};
 use super::simulation::gather_simulation;
 use crate::config::{Custom, Detected, ISTIO_SYSTEM, MeshProfile, Setting};
@@ -744,7 +744,7 @@ async fn answers_end_before_the_connection(
         std::future::pending().await
     };
     let got = tokio::select! {
-        got = http_get_over(ours, "/stats") => got,
+        got = http_over(ours, http::Method::GET, "/stats") => got,
         () = serve => unreachable!(),
         () = tokio::time::sleep(Duration::from_secs(5)) => {
             panic!("waited for the connection to close")
@@ -759,7 +759,9 @@ async fn answers_end_before_the_connection(
 async fn a_connection_that_closes_is_not_an_empty_answer() {
     let (ours, theirs) = tokio::io::duplex(1024);
     drop(theirs);
-    let error = http_get_over(ours, "/stats").await.unwrap_err();
+    let error = http_over(ours, http::Method::GET, "/stats")
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "no answer");
 }
 

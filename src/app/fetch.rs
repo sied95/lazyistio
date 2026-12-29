@@ -111,6 +111,7 @@ impl App {
         // What it said may no longer hold. It is slow: only if it was asked for.
         self.analysis.due = self.analyze.expire();
         self.logs.clear();
+        self.log_level.expire();
         self.authz.clear();
         self.peer_auth.clear();
         self.inbound.expire();
@@ -355,6 +356,26 @@ impl App {
         );
     }
 
+    fn spawn_log_level_fetch(&mut self) {
+        let Some(w) = &self.selected_workload else {
+            return;
+        };
+        let key = format!("{}/{}", w.namespace, w.name);
+        let Some(ticket) = self.log_level.start(&key) else {
+            return;
+        };
+        let client = self.client.clone();
+        let (namespace, pod) = (w.namespace.clone(), w.name.clone());
+        let port = self.profile.envoy_admin_port;
+        let command = format!("istioctl proxy-config log {pod}.{namespace}");
+        self.spawn_logged(
+            (command, false),
+            async move { k8s::fetch_log_level(client, &namespace, &pod, port).await },
+            |_| None,
+            move |result| AppEvent::LogLevel(ticket, result),
+        );
+    }
+
     pub(super) fn spawn_inbound_fetch(&mut self) {
         let Some(w) = self.selected_workload.clone() else {
             return;
@@ -478,6 +499,7 @@ impl App {
 
         if self.detail_tab == LOGS_TAB {
             self.spawn_logs_fetch();
+            self.spawn_log_level_fetch();
         }
 
         // What comes in is read from other pods: only when asked for.

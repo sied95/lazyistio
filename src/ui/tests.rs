@@ -29,6 +29,7 @@ use crate::mesh::gateway;
 use crate::mesh::inbound::{self, GatewayEntry, Origin};
 use crate::mesh::istiod::{Metrics, Reading, Replica};
 use crate::mesh::mtls::{Cert, Outbound, Secret};
+use crate::mesh::proxy_log::{AccessLogging, Level};
 use crate::mesh::pushed::Kind;
 use crate::mesh::registry::Registry;
 use crate::mesh::time;
@@ -806,6 +807,47 @@ async fn logs_that_failed_are_loading_again_after_a_refresh() {
     let screen = draw(&mut app, 120, 36);
     row(&screen, "loading istio-proxy logs");
     assert!(!screen.contains("forbidden"), "{screen}");
+}
+
+#[tokio::test]
+async fn logs_tell_how_much_the_proxy_writes() {
+    let mut app = app();
+    app.detail_tab = LOGS_TAB;
+    let line = "2026-12-24T17:40:59.001Z\terror\tenvoy config external/x.cc:1\tbad route";
+    app.logs = Loaded::ready("default/a", format!("{}\n{line}", logs()));
+    let screen = draw(&mut app, 120, 36);
+    row(&screen, "level … · access log off");
+    row(
+        &screen,
+        "17:40:58 info xdsproxy connected to upstream XDS server",
+    );
+    row(
+        &screen,
+        "17:40:59 error envoy config external/x.cc:1 bad route",
+    );
+
+    let others = vec![
+        ("misc".to_string(), "error".to_string()),
+        ("rbac".to_string(), "trace".to_string()),
+    ];
+    let main = "debug".to_string();
+    app.log_level = Loaded::ready("default/a", Level { main, others });
+    app.envoy.as_mut().unwrap().access_logging = AccessLogging::On;
+    let screen = draw(&mut app, 80, 24);
+    row(&screen, "level debug (+1 others) · access log on");
+}
+
+#[rstest]
+#[case::off(AccessLogging::Off, "access logging is off")]
+#[case::on(AccessLogging::On, "no requests in these lines")]
+#[case::elsewhere(AccessLogging::Elsewhere(vec!["open_telemetry".into()]), "logged to open_telemetry, not here")]
+#[tokio::test]
+async fn logs_without_requests_say_why(#[case] logging: AccessLogging, #[case] expected: &str) {
+    let mut app = app();
+    app.detail_tab = LOGS_TAB;
+    app.logs = Loaded::ready("default/a", "2026-12-24T17:40:58Z\tinfo\tready".to_string());
+    app.envoy.as_mut().unwrap().access_logging = logging;
+    row(&draw(&mut app, 120, 36), expected);
 }
 
 #[tokio::test]

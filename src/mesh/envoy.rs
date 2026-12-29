@@ -1,6 +1,7 @@
 //! Envoy's `/config_dump` and cluster names (pure).
 
 use crate::mesh::mtls;
+use crate::mesh::proxy_log::{self, AccessLogging};
 use crate::mesh::pushed::{self, Pushed};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -11,6 +12,10 @@ fn listener_of(entry: &Value) -> Option<&Value> {
     entry
         .get("listener")
         .or_else(|| entry.get("active_state").and_then(|s| s.get("listener")))
+}
+
+pub(super) fn listeners(config_dump: &Value) -> impl Iterator<Item = &Value> {
+    sections(config_dump, ["dynamic_listeners", "static_listeners"]).filter_map(listener_of)
 }
 
 fn listener_name(listener: &Value, entry: &Value) -> String {
@@ -589,6 +594,7 @@ pub struct EnvoyView {
     /// Where TLS connections started by applications go.
     pub tls_routes: Vec<TlsRoute>,
     pub node: Node,
+    pub access_logging: AccessLogging,
     /// Kubernetes clusters seen in the endpoints, by a name that fits.
     pub short_names: HashMap<String, String>,
 }
@@ -695,6 +701,7 @@ impl EnvoyView {
             pushed: pushed::parse(config_dump),
             tls_routes: parse_tls_routes(config_dump),
             node,
+            access_logging: proxy_log::access_logging(config_dump),
             short_names,
         }
     }

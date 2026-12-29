@@ -6,9 +6,96 @@ use super::theme;
 use crate::app::App;
 use crate::app::State;
 use crate::mesh::envoy;
+use crate::mesh::proxy_log::{self, AccessLogging, Severity};
 use crate::mesh::{explain, observability};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
+
+/// How much the proxy writes, and whether requests are part of it.
+pub(super) fn logs_head(app: &App) -> Line<'static> {
+    let mut spans = match app.log_level.state() {
+        State::Ready(level) => {
+            let color = match level.main.as_str() {
+                "debug" | "trace" => theme::YELLOW,
+                _ => theme::TEXT,
+            };
+            // Istio itself asks for less of `misc`.
+            let other = |(name, level): &&(String, String)| name != "misc" || level != "error";
+            let others = level.others.iter().filter(other).count();
+            let mut spans = vec![fg("level ", theme::GRAY), fg(level.main.clone(), color)];
+            if others > 0 {
+                spans.push(fg(format!(" (+{others} others)"), theme::GRAY));
+            }
+            spans
+        }
+        State::Failed(_) => vec![fg("level unknown", theme::GRAY)],
+        State::Idle | State::Loading => vec![fg("level …", theme::GRAY)],
+    };
+    if let Some(envoy) = &app.envoy {
+        spans.push(fg(" · access log ", theme::GRAY));
+        spans.push(match &envoy.access_logging {
+            AccessLogging::On => Span::raw("on"),
+            AccessLogging::Received => Span::raw("inbound only"),
+            AccessLogging::Made => Span::raw("outbound only"),
+            AccessLogging::Filtered => Span::raw("on, filtered"),
+            AccessLogging::Elsewhere(names) => {
+                fg(format!("to {}", names.join(", ")), theme::YELLOW)
+            }
+            AccessLogging::Off => fg("off", theme::YELLOW),
+        });
+    }
+    Line::from(spans)
+}
+
+/// What to say when there is no request in the log.
+fn no_requests(app: &App) -> Vec<Line<'static>> {
+    let enable = "to enable it mesh-wide: meshConfig.accessLogFile=/dev/stdout";
+    match app.envoy.as_ref().map(|e| &e.access_logging) {
+        None => vec![
+            hint("no requests logged: access logging may be disabled."),
+            hint(enable),
+        ],
+        Some(AccessLogging::On) => vec![hint("no requests in these lines of the log")],
+        Some(AccessLogging::Received) => {
+            vec![hint(
+                "no requests received; the ones it makes are not logged",
+            )]
+        }
+        Some(AccessLogging::Made) => {
+            vec![hint(
+                "no requests made; the ones it receives are not logged",
+            )]
+        }
+        Some(AccessLogging::Filtered) => {
+            vec![hint(
+                "no requests logged: only some of them are, see Telemetry",
+            )]
+        }
+        Some(AccessLogging::Elsewhere(names)) => {
+            let to = names.join(", ");
+            vec![hint(format!("requests are logged to {to}, not here"))]
+        }
+        Some(AccessLogging::Off) => vec![
+            hint("access logging is off: requests are not logged."),
+            hint(enable),
+        ],
+    }
+}
+
+/// `17:40:58 warning envoy config …`
+fn entry_row(entry: &proxy_log::Entry, max: usize) -> Line<'static> {
+    let color = match entry.severity() {
+        Severity::Error => theme::RED,
+        Severity::Warning => theme::YELLOW,
+        Severity::Other => theme::GRAY,
+    };
+    let room = max.saturating_sub(8 + 1 + entry.level.len() + 1);
+    Line::from(vec![
+        fg(cell(&entry.time, 8), theme::GRAY),
+        fg(format!(" {} ", entry.level), color),
+        fg(truncate(&entry.message, room), theme::GRAY),
+    ])
+}
 
 pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
     let logs = match app.logs.state() {
@@ -17,7 +104,9 @@ pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
         State::Idle | State::Loading => return vec![hint("loading istio-proxy logs…")],
     };
     if logs.trim().is_empty() {
-        return vec![hint("no istio-proxy log entries yet")];
+        let mut text = vec![hint("no istio-proxy log entries yet")];
+        text.extend(no_requests(app));
+        return text;
     }
     let filtered = !app.filters.logs.is_empty();
     let lines = app.log_lines();
@@ -34,16 +123,16 @@ pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
         .iter()
         .map(|(raw, entry)| match entry {
             Some(e) => log_row(e, home, max),
-            None => Line::from(fg(truncate(&raw.replace('\t', " "), max), theme::GRAY)),
+            None => match proxy_log::parse_entry(raw) {
+                Some(entry) => entry_row(&entry, max),
+                None => Line::from(fg(truncate(&raw.replace('\t', " "), max), theme::GRAY)),
+            },
         })
         .collect();
 
     if !filtered && entries.iter().all(|(_, e)| e.is_none()) {
         text.push(Line::default());
-        text.push(hint("no requests logged: access logging may be disabled."));
-        text.push(hint(
-            "to enable it mesh-wide: meshConfig.accessLogFile=/dev/stdout",
-        ));
+        text.extend(no_requests(app));
     }
 
     let mut flags: Vec<&str> = entries

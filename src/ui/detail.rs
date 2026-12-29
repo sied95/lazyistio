@@ -6,7 +6,7 @@ use super::explain::{explain_body, explain_list};
 use super::gateways::gateways_view;
 use super::help::help_body;
 use super::istiod::istiod_view;
-use super::logs::logs_body;
+use super::logs::{logs_body, logs_head};
 use super::mtls::{mtls_body, unix_now};
 use super::panels::kind_tag;
 use super::proxy::{clusters_body, endpoints_body};
@@ -374,7 +374,11 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
             .log_cursor()
             .filter(|_| app.showing_logs() && app.logs.error().is_none());
         let cursor = line.map(|i| i..i + 1);
-        (Vec::new(), detail_body(app, max), cursor, Vec::new())
+        let head = match app.showing_logs() {
+            true => vec![logs_head(app)],
+            false => Vec::new(),
+        };
+        (head, detail_body(app, max), cursor, Vec::new())
     };
     Some(DetailView {
         title: truncate_pod(&w.name, max),

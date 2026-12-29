@@ -12,6 +12,7 @@ use crate::mesh::envoy::{EnvoyView, RouteRow, destinations};
 use crate::mesh::gateway::Gateway;
 use crate::mesh::inbound::{Inbound, Ref};
 use crate::mesh::istiod::Reading;
+use crate::mesh::proxy_log::Level;
 use crate::mesh::xds::ProxyStatus;
 use ratatui::widgets::ListState;
 use std::time::Duration;
@@ -50,6 +51,7 @@ pub enum AppEvent {
     // The answers with a ticket are for the `Loaded` of the same name.
     Analyze(Ticket, anyhow::Result<Vec<AnalyzeMessage>>),
     Logs(Ticket, anyhow::Result<String>),
+    LogLevel(Ticket, anyhow::Result<Level>),
     Authz(Ticket, anyhow::Result<(Vec<AuthzPolicy>, Option<String>)>),
     /// What istiod says about the proxies, and the replicas that did not answer.
     Sync(Ticket, anyhow::Result<(Vec<ProxyStatus>, Vec<String>)>),
@@ -300,6 +302,9 @@ impl App {
                     messages
                 });
                 self.analyze.receive(ticket, sorted);
+            }
+            AppEvent::LogLevel(ticket, result) => {
+                self.log_level.receive(ticket, result);
             }
             AppEvent::Logs(ticket, result) => {
                 if self.logs.receive(ticket, result) {
