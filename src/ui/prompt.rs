@@ -17,12 +17,14 @@ pub(super) fn render_prompt(frame: &mut Frame, app: &App, prompt: &Prompt, main:
         PromptKind::Filter { .. } => "/".to_string(),
         PromptKind::Setting(setting) => format!("{}: ", setting.name()),
         PromptKind::Request => "simulate: ".to_string(),
+        PromptKind::LogLevel => "log level: ".to_string(),
     };
     let keys = match prompt.kind {
         PromptKind::Command => "   enter go  tab complete  esc cancel",
         PromptKind::Filter { .. } => "   enter apply  esc revert",
         PromptKind::Setting(s) if s.is_list() => "   enter save  esc cancel  (comma-separated)",
         PromptKind::Setting(_) => "   enter save  esc cancel",
+        PromptKind::LogLevel => "   ↑↓ choose  enter copy the command  esc cancel",
         PromptKind::Request => "   enter run  esc cancel  (METHOD host:port/path header=value)",
     };
     let hint = match &prompt.error {
@@ -78,7 +80,11 @@ pub(super) fn render_prompt(frame: &mut Frame, app: &App, prompt: &Prompt, main:
     frame
         .buffer_mut()
         .set_style(popup, Style::default().fg(theme::TEXT).bg(theme::BG));
-    let block = panel("Go to", position(&state, suggestions.len()), true);
+    let title = match prompt.kind {
+        PromptKind::LogLevel => "Level of this proxy",
+        _ => "Go to",
+    };
+    let block = panel(title, position(&state, suggestions.len()), true);
     render_list(frame, popup, block, items, &mut state, true);
 }
 
@@ -209,7 +215,7 @@ pub(super) fn hints(app: &mut App) -> Vec<(String, String)> {
             keys.push(("enter", "policy"));
         }
         if app.focus == Focus::Detail && app.showing_logs() {
-            keys.extend([("enter", "diagnose"), ("x", "explain")]);
+            keys.extend([("enter", "diagnose"), ("x", "explain"), ("L", "level")]);
         }
         if app.focus == Focus::Detail && app.on_xds_tab() {
             keys.extend([("enter", "YAML"), ("t", "type")]);

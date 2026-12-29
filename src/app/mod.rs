@@ -89,6 +89,8 @@ pub enum PromptKind {
     },
     Request,
     Setting(Setting),
+    /// A level for the log of the open proxy.
+    LogLevel,
 }
 
 /// A log line opened from the Logs tab.
@@ -246,6 +248,8 @@ pub struct App {
     watch_id: u64,
     /// `y` was pressed; the event loop does the copying.
     pub copy_requested: bool,
+    /// A command that was asked for, to be copied instead of what is on screen.
+    pub command_to_copy: Option<String>,
     /// Outcome of the last copy, on screen until the next key. `Err` for
     /// failures.
     pub notice: Option<Result<String, String>>,
@@ -329,6 +333,7 @@ impl App {
             commands: CommandLog::default(),
             watch_id: 0,
             copy_requested: false,
+            command_to_copy: None,
             notice: None,
         }
     }

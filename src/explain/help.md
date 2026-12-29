@@ -120,6 +120,7 @@ The other lines are from Envoy and the Istio agent, and have a level. The line o
 - ↑↓ | choose a request
 - enter | diagnose it: what failed, and which resource is behind it
 - x | explain its code
+- L | choose a level, and copy the istioctl command that sets it until the pod restarts
 - / | filter by any text of the line
 - 1-7 | tabs
 

@@ -157,6 +157,34 @@ fn of_listeners<'a>(listeners: impl Iterator<Item = &'a Value>) -> AccessLogging
     found
 }
 
+/// Levels to choose from, and what to expect of them.
+pub const CHOICES: [(&str, &str); 5] = [
+    ("debug", "each step of a request; headers show up too"),
+    ("info", "a little more than the default"),
+    ("warning", "the default of Istio"),
+    ("error", "only what failed"),
+    ("trace", "everything; heavy on the proxy"),
+];
+
+/// Changes the level of a running proxy, until it restarts.
+pub fn level_command(level: &str, namespace: &str, pod: &str, context: Option<&str>) -> String {
+    let mut command = format!("istioctl proxy-config log {pod}.{namespace} --level {level}");
+    if let Some(context) = context {
+        command += &format!(" --context {}", shell_word(context));
+    }
+    command
+}
+
+/// Quoted if the shell would take it for something else.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +234,17 @@ mod tests {
         let main = "warning".to_string();
         assert_eq!(level, Some(Level { main, others }));
         assert_eq!(parse_level("Forbidden"), None);
+    }
+
+    #[rstest]
+    #[case("kind-lab", "kind-lab")]
+    #[case("arn:aws:eks:x:1:cluster/shop", "arn:aws:eks:x:1:cluster/shop")]
+    #[case("a b; it's", r"'a b; it'\''s'")]
+    fn the_command_is_for_the_cluster_on_screen(#[case] context: &str, #[case] word: &str) {
+        assert_eq!(
+            level_command("debug", "shop", "cart-1", Some(context)),
+            format!("istioctl proxy-config log cart-1.shop --level debug --context {word}")
+        );
     }
 
     fn stdout() -> Value {

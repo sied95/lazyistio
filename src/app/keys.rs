@@ -2,6 +2,7 @@
 
 use super::{App, Filters, Focus, Prompt, PromptKind, ROUTES_TAB, XDS_TAB};
 use crate::config::{self, Setting};
+use crate::mesh::proxy_log;
 use crate::palette::{self, Command, Names, Suggestion};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -133,6 +134,18 @@ impl App {
                 text,
                 ..
             }) => palette::suggest(text, &self.names()),
+            Some(Prompt {
+                kind: PromptKind::LogLevel,
+                text,
+                ..
+            }) => proxy_log::CHOICES
+                .iter()
+                .filter(|(level, _)| level.starts_with(text.trim()))
+                .map(|(level, hint)| Suggestion {
+                    text: level.to_string(),
+                    hint: hint.to_string(),
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -248,6 +261,8 @@ impl App {
         };
         let is_command = matches!(prompt.kind, PromptKind::Command);
         let is_request = matches!(prompt.kind, PromptKind::Request);
+        let is_level = matches!(prompt.kind, PromptKind::LogLevel);
+        let has_choices = is_command || is_level;
         // Answered as a whole, and empty is an answer too.
         let is_value = is_request || matches!(prompt.kind, PromptKind::Setting(_));
         let mut edited = false;
@@ -260,6 +275,19 @@ impl App {
                 {
                     self.set_filter(before);
                 }
+                return false;
+            }
+            KeyCode::Enter if is_level => {
+                let Some(level) = suggestions.get(prompt.picked.unwrap_or(0)) else {
+                    prompt.error = Some("not a level of Envoy".to_string());
+                    return false;
+                };
+                self.prompt = None;
+                self.command_to_copy = self.selected_workload.as_ref().map(|w| {
+                    let context = self.kube_context.as_deref();
+                    proxy_log::level_command(&level.text, &w.namespace, &w.name, context)
+                });
+                self.copy_requested = true;
                 return false;
             }
             KeyCode::Enter if is_request => {
@@ -349,13 +377,13 @@ impl App {
                 }
                 return false;
             }
-            KeyCode::Down if is_command && !suggestions.is_empty() => {
+            KeyCode::Down if has_choices && !suggestions.is_empty() => {
                 let next = prompt
                     .picked
                     .map_or(0, |i| (i + 1).min(suggestions.len() - 1));
                 prompt.picked = Some(next);
             }
-            KeyCode::Up if is_command => {
+            KeyCode::Up if has_choices => {
                 prompt.picked = prompt.picked.and_then(|i| i.checked_sub(1));
             }
             KeyCode::Backspace => {
@@ -379,7 +407,7 @@ impl App {
         if edited && let Some(prompt) = &mut self.prompt {
             prompt.picked = None;
             prompt.error = None;
-            if !is_command && !is_value {
+            if !has_choices && !is_value {
                 let text = prompt.text.clone();
                 self.set_filter(text);
             }
@@ -448,6 +476,14 @@ impl App {
                 });
             }
             KeyCode::Char('y') => self.copy_requested = true,
+            KeyCode::Char('L') if self.focus == Focus::Detail && self.showing_logs() => {
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::LogLevel,
+                    text: String::new(),
+                    picked: Some(0),
+                    error: None,
+                });
+            }
             KeyCode::Char('t') if self.focus == Focus::Resources => self.cycle_kind(1),
             KeyCode::Char('T') if self.focus == Focus::Resources => self.cycle_kind(-1),
             KeyCode::Char('t') if self.focus == Focus::Detail && self.on_xds_tab() => {

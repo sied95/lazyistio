@@ -54,6 +54,7 @@ pub async fn run(terminal: &mut DefaultTerminal, cluster: Connection) -> anyhow:
             }
             if std::mem::take(&mut app.copy_requested) {
                 app.notice = Some(copy(&app).await);
+                app.command_to_copy = None;
             }
             dirty = true;
         }

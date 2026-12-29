@@ -851,6 +851,32 @@ async fn logs_without_requests_say_why(#[case] logging: AccessLogging, #[case] e
 }
 
 #[tokio::test]
+async fn a_level_is_chosen_to_copy_its_command() {
+    let mut app = app();
+    app.focus = Focus::Detail;
+    app.detail_tab = LOGS_TAB;
+    app.on_key(KeyCode::Char('L').into());
+    let screen = draw(&mut app, 80, 24);
+    row(&screen, "Level of this proxy");
+    row(&screen, "headers show up too");
+    app.on_key(KeyCode::Down.into());
+    app.on_key(KeyCode::Down.into());
+    app.on_key(KeyCode::Enter.into());
+    assert!(app.prompt.is_none() && app.copy_requested);
+    let copied = copyable(&app).unwrap().text;
+    assert!(
+        copied.starts_with("istioctl proxy-config log productpage-"),
+        "{copied}"
+    );
+    assert!(copied.contains(".default --level warning"), "{copied}");
+
+    app.on_key(KeyCode::Char('L').into());
+    app.on_key(KeyCode::Char('z').into());
+    app.on_key(KeyCode::Enter.into());
+    row(&draw(&mut app, 80, 24), "not a level of Envoy");
+}
+
+#[tokio::test]
 async fn logs_take_one_row_per_request() {
     let mut app = app();
     app.detail_tab = LOGS_TAB;

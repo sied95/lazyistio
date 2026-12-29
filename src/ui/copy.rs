@@ -30,6 +30,12 @@ pub struct Copyable {
 /// What `y` copies: the selected item of the panel in focus, as plain text
 /// ready to paste. `None` when there is nothing there (yet).
 pub fn copyable(app: &App) -> Option<Copyable> {
+    if let Some(command) = &app.command_to_copy {
+        return Some(Copyable {
+            what: "command, for you to run".to_string(),
+            text: command.clone(),
+        });
+    }
     let item = |what: &str, text: String| {
         let what = what.to_string();
         (!text.trim().is_empty()).then_some(Copyable { what, text })
