@@ -1,6 +1,7 @@
 //! The gateways of the cluster (`:gws`).
 
 use super::events::AppEvent;
+use super::loaded::{Loaded, Ticket};
 use super::view::{has_text, route_has_text};
 use super::{App, Focus};
 use crate::k8s;
@@ -23,8 +24,7 @@ pub struct GatewayRouteList {
     pub gateway: Gateway,
     /// Pod they are read from; `None` when there is nothing to read.
     pub pod: Option<Ref>,
-    /// `None` while loading.
-    pub rows: Option<Result<Vec<RouteRow>, String>>,
+    pub rows: Loaded<Vec<RouteRow>>,
     pub cursor: usize,
 }
 
@@ -47,7 +47,7 @@ impl App {
             .gateways
             .routes
             .iter()
-            .filter_map(|r| r.rows.as_ref()?.as_ref().ok())
+            .filter_map(|r| r.rows.value())
             .flatten();
         let filter = &self.filters.gateway_routes;
         rows.filter(|r| route_has_text(r, filter, self.home_namespace()))
@@ -106,14 +106,15 @@ impl App {
         self.gateways.routes = Some(GatewayRouteList {
             gateway,
             pod,
-            rows: None,
+            rows: Loaded::default(),
             cursor: 0,
         });
         self.spawn_gateway_routes_fetch();
     }
 
     pub(super) fn refresh_gateways(&mut self) {
-        if self.gateways.routes.is_some() {
+        if let Some(open) = &mut self.gateways.routes {
+            open.rows.expire();
             self.spawn_gateway_routes_fetch();
         } else {
             self.spawn_gateways_fetch();
@@ -140,23 +141,22 @@ impl App {
     }
 
     fn spawn_gateway_routes_fetch(&mut self) {
-        let Some(open) = &self.gateways.routes else {
+        let Some(open) = &mut self.gateways.routes else {
             return;
         };
         let Some(pod) = open.pod.clone() else {
             return;
         };
-        let (client, gateway, id) = (
-            self.client.clone(),
-            open.gateway.clone(),
-            open.gateway.id.clone(),
-        );
+        let Some(ticket) = open.rows.start(&format!("{}/{}", pod.0, pod.1)) else {
+            return;
+        };
+        let (client, gateway) = (self.client.clone(), open.gateway.clone());
         let command = self.proxy_config_command("routes", &pod.0, &pod.1);
         self.spawn_logged(
             (command, false),
             k8s::fetch_gateway_routes(client, pod, gateway, self.profile.envoy_admin_port),
             |_| None,
-            move |result| AppEvent::GatewayRoutes { id, result },
+            move |result| AppEvent::GatewayRoutes(ticket, result),
         );
     }
 
@@ -180,10 +180,13 @@ impl App {
         }
     }
 
-    pub(super) fn set_gateway_routes(&mut self, id: Ref, result: anyhow::Result<Vec<RouteRow>>) {
-        // Another one was opened in the meantime.
-        if let Some(open) = self.gateways.routes.as_mut().filter(|o| o.gateway.id == id) {
-            open.rows = Some(result.map_err(|e| format!("{e:#}")));
+    pub(super) fn set_gateway_routes(
+        &mut self,
+        ticket: Ticket,
+        result: anyhow::Result<Vec<RouteRow>>,
+    ) {
+        if let Some(open) = &mut self.gateways.routes {
+            open.rows.receive(ticket, result);
         }
         let last = self.visible_gateway_routes().len().saturating_sub(1);
         if let Some(open) = &mut self.gateways.routes {

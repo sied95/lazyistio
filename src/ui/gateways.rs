@@ -6,7 +6,7 @@ use super::text::{
     truncate, width, wrap_line,
 };
 use super::theme;
-use crate::app::{App, GatewayRouteList};
+use crate::app::{App, GatewayRouteList, State};
 use crate::mesh::envoy::{self, RouteRow};
 use crate::mesh::gateway::{self, Gateway, Scenario};
 use crate::mesh::inbound::TLS_ROUTE;
@@ -201,10 +201,12 @@ fn routes_of(app: &App, open: &GatewayRouteList, max: usize) -> TableView {
         ));
     }
     let head: Lines = head.into_iter().flat_map(|l| wrap_line(l, max)).collect();
-    match &open.rows {
-        None => return (head, vec![hint("reading routes…")], None, Vec::new()),
-        Some(Err(e)) => return (head, vec![error_line(e)], None, Vec::new()),
-        Some(Ok(_)) => {}
+    match open.rows.state() {
+        State::Idle | State::Loading => {
+            return (head, vec![hint("reading routes…")], None, Vec::new());
+        }
+        State::Failed(e) => return (head, vec![error_line(e)], None, Vec::new()),
+        State::Ready(_) | State::Outdated(..) => {}
     }
     let mut head = head;
     let rows = app.visible_gateway_routes();

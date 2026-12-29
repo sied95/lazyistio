@@ -374,7 +374,11 @@ fn draw(app: &mut App, w: u16, h: u16) -> String {
                 format!("where-{}-{}", app.whereis.host, app.whereis.found.is_some())
             }
             _ if app.gateways.open => {
-                let rows = app.gateways.routes.as_ref().map(|r| r.rows.is_some());
+                let rows = app
+                    .gateways
+                    .routes
+                    .as_ref()
+                    .map(|r| r.rows.value().is_some());
                 format!("gateways-{rows:?}-{}", app.gateways.cursor)
             }
             _ if app.istiod.open => {
@@ -2853,19 +2857,12 @@ async fn screens_of_the_gateways(#[values((80, 24), (120, 36), (180, 50))] (w, h
                  "route": {"cluster": "outbound|80||relay.shop.svc.cluster.local"}}]},
             {"name": "web.shop.svc.cluster.local:15443", "domains": ["web.shop.svc.cluster.local"], "routes": [
                 {"match": {"prefix": "/"}, "route": {"cluster": "outbound|80||web.shop.svc.cluster.local"}}]}]}}]}));
-    let id = (
-        "istio-system".to_string(),
-        "cross-network-gateway".to_string(),
-    );
-    app.apply(AppEvent::GatewayRoutes {
-        id: ("x".into(), "other".into()),
-        result: Ok(vec![]),
-    });
+    let open = &mut app.gateways.routes.as_mut().unwrap().rows;
+    let late = open.start("another/gateway").unwrap();
+    let ticket = open.start("this/one").unwrap();
+    app.apply(AppEvent::GatewayRoutes(late, Ok(vec![])));
     row(&draw(&mut app, w, h), "reading routes…");
-    app.apply(AppEvent::GatewayRoutes {
-        id,
-        result: Ok(rows),
-    });
+    app.apply(AppEvent::GatewayRoutes(ticket, Ok(rows)));
     let screen = draw(&mut app, w, h);
     row(&screen, "relay.shop");
     row(&screen, "web.shop");

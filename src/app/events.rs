@@ -10,7 +10,7 @@ use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::Diagnosis;
 use crate::mesh::envoy::{EnvoyView, RouteRow, destinations};
 use crate::mesh::gateway::Gateway;
-use crate::mesh::inbound::{Inbound, Ref};
+use crate::mesh::inbound::Inbound;
 use crate::mesh::istiod::Reading;
 use crate::mesh::proxy_log::Level;
 use crate::mesh::xds::ProxyStatus;
@@ -65,10 +65,8 @@ pub enum AppEvent {
     },
     /// Gateways of the cluster, and what could not be read.
     Gateways(anyhow::Result<(Vec<Gateway>, Vec<String>)>),
-    GatewayRoutes {
-        id: Ref,
-        result: anyhow::Result<Vec<RouteRow>>,
-    },
+    /// For the `rows` of the open gateway.
+    GatewayRoutes(Ticket, anyhow::Result<Vec<RouteRow>>),
     Registry(anyhow::Result<RegistryReading>),
     ControlPlane(anyhow::Result<Reading>),
     /// Diagnosis of the open request, matched by `id`.
@@ -326,7 +324,7 @@ impl App {
             }
             AppEvent::Simulated { id, evidence } => self.set_simulation_evidence(id, evidence),
             AppEvent::Gateways(result) => self.set_gateways(result),
-            AppEvent::GatewayRoutes { id, result } => self.set_gateway_routes(id, result),
+            AppEvent::GatewayRoutes(ticket, result) => self.set_gateway_routes(ticket, result),
             AppEvent::Registry(result) => self.set_registry(result),
             AppEvent::ControlPlane(result) => self.set_control_plane(result),
             AppEvent::Diagnosed { id, diagnosis } => {
