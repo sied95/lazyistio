@@ -15,7 +15,7 @@ use std::time::Duration;
 pub(super) const ISTIO_PROXY_CONTAINER: &str = "istio-proxy";
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct WorkloadInfo {
+pub struct PodInfo {
     pub namespace: String,
     pub name: String,
     pub has_sidecar: bool,
@@ -39,7 +39,7 @@ pub const ROLLOUT_LABELS: [&str; 5] = [
     "apps.kubernetes.io/pod-index",
 ];
 
-impl WorkloadInfo {
+impl PodInfo {
     /// Name of the workload behind the pod: `productpage-v1-54bb874995-r4t6h`
     /// is `productpage-v1`. The pod name when that cannot be told.
     pub fn owner(&self) -> &str {
@@ -71,7 +71,7 @@ fn is_gateway(spec: &PodSpec) -> bool {
     matches!(args, Some([proxy, role, ..]) if proxy == "proxy" && (role == "router" || role == "waypoint"))
 }
 
-pub fn workload_from_pod(pod: &Pod) -> WorkloadInfo {
+pub fn workload_from_pod(pod: &Pod) -> PodInfo {
     let name = pod.metadata.name.clone().unwrap_or_default();
     let namespace = pod.metadata.namespace.clone().unwrap_or_default();
     let service_account = pod
@@ -82,7 +82,7 @@ pub fn workload_from_pod(pod: &Pod) -> WorkloadInfo {
     let proxy_image = pod.spec.as_ref().and_then(proxy_container_image);
     let has_sidecar = proxy_image.is_some();
     let proxy_version = proxy_version_from_image(proxy_image);
-    WorkloadInfo {
+    PodInfo {
         namespace,
         name,
         has_sidecar,
@@ -140,7 +140,7 @@ pub(super) async fn pods_anywhere(
 #[derive(Debug, Clone, PartialEq)]
 pub struct PodSnapshot {
     /// Sorted by name.
-    pub workloads: Vec<WorkloadInfo>,
+    pub workloads: Vec<PodInfo>,
     /// False while the first listing is still arriving, page by page.
     pub complete: bool,
 }
@@ -165,8 +165,8 @@ pub(super) async fn watch_pods_stream(
 
     // `listing` collects a list in progress and replaces `current` when
     // complete.
-    let mut current: BTreeMap<String, WorkloadInfo> = BTreeMap::new();
-    let mut listing: BTreeMap<String, WorkloadInfo> = BTreeMap::new();
+    let mut current: BTreeMap<String, PodInfo> = BTreeMap::new();
+    let mut listing: BTreeMap<String, PodInfo> = BTreeMap::new();
     let mut complete = false;
 
     // A busy namespace would otherwise send a full copy for each pod event.

@@ -4,7 +4,7 @@ use super::detail::{config_dump_pending, home_namespace};
 use super::text::{bold, cell, error_line, fg, heading, hint, width};
 use super::theme;
 use crate::app::App;
-use crate::k8s::WorkloadInfo;
+use crate::k8s::PodInfo;
 use crate::mesh::envoy;
 use crate::mesh::mtls::{self, Cert, Mode, Outbound, Secret, Validity};
 use crate::mesh::time;
@@ -57,7 +57,7 @@ pub(super) fn validity_span(cert: &Cert, now: i64, renewed: bool) -> Span<'stati
 
 pub(super) fn push_certificates(
     text: &mut Vec<Line<'static>>,
-    w: &WorkloadInfo,
+    w: &PodInfo,
     secrets: &[Secret],
     now: i64,
 ) {
@@ -129,7 +129,7 @@ pub(super) fn push_certificates(
     }
 }
 
-pub(super) fn push_accepts(text: &mut Vec<Line<'static>>, app: &App, w: &WorkloadInfo) {
+pub(super) fn push_accepts(text: &mut Vec<Line<'static>>, app: &App, w: &PodInfo) {
     if !app.as_peer(w).in_mesh {
         text.push(Line::from(vec![
             bold("○ NOT ENFORCED", theme::YELLOW),

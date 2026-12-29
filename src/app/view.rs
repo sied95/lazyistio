@@ -1,7 +1,7 @@
 //! What is selected, filtered and visible.
 
 use super::{App, LOGS_TAB, ROUTES_TAB};
-use crate::k8s::{self, IstioResource, WorkloadInfo};
+use crate::k8s::{self, IstioResource, PodInfo};
 use crate::mesh::authz::Peer;
 use crate::mesh::diagnose;
 use crate::mesh::envoy::{self, EndpointEntry, RouteRow};
@@ -128,8 +128,7 @@ impl App {
     /// Whether the pods of a destination are gateways. `None` when they were not
     /// read: Envoy does not tell, and the name of a Service proves nothing.
     pub fn is_gateway(&self, cluster: &str) -> Option<bool> {
-        let any =
-            |pods: &[&WorkloadInfo]| (!pods.is_empty()).then(|| pods.iter().any(|p| p.is_gateway));
+        let any = |pods: &[&PodInfo]| (!pods.is_empty()).then(|| pods.iter().any(|p| p.is_gateway));
         let evidence = self.simulation.as_ref().and_then(|s| s.evidence.as_ref());
         let read = evidence.and_then(|e| {
             let pods = e.pods.get(&diagnose::kubernetes_service(cluster)?)?;
@@ -254,7 +253,7 @@ impl App {
         !places.is_empty() && places.iter().all(|p| p.remote.is_some())
     }
 
-    pub fn as_peer(&self, w: &WorkloadInfo) -> Peer {
+    pub fn as_peer(&self, w: &PodInfo) -> Peer {
         let ambient = self
             .namespaces
             .iter()
@@ -347,13 +346,13 @@ impl App {
             .map(|ns| ns.ambient)
     }
 
-    pub fn selected_ns_workloads(&self) -> Vec<&WorkloadInfo> {
+    pub fn selected_ns_workloads(&self) -> Vec<&PodInfo> {
         let mut workloads = self.ns_workloads();
         workloads.retain(|w| has_text(&w.name, &self.filters.workloads));
         workloads
     }
 
-    pub fn ns_workloads(&self) -> Vec<&WorkloadInfo> {
+    pub fn ns_workloads(&self) -> Vec<&PodInfo> {
         match self.selected_namespace() {
             Some(ns) => self
                 .workloads

@@ -31,7 +31,7 @@ pub use whereis::{RegistryReading, WhereIs};
 
 use crate::commands::CommandLog;
 use crate::config::{Custom, Detected, MeshProfile, Setting};
-use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo, WorkloadInfo};
+use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo, PodInfo};
 use crate::mesh::analyze::AnalyzeMessage;
 use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::Diagnosis;
@@ -152,13 +152,13 @@ pub struct App {
     pub namespaces: Vec<NamespaceInfo>,
     pub focus: Focus,
     pub namespaces_list: ListState,
-    pub workloads: Vec<WorkloadInfo>,
+    pub workloads: Vec<PodInfo>,
     /// False while `workloads` is empty, partial or left from an earlier visit
     /// because the listing has not finished.
     pub workloads_loaded: bool,
     /// Last known pods of the namespaces already visited, shown right away
     /// when coming back to one.
-    visited: HashMap<String, Vec<WorkloadInfo>>,
+    visited: HashMap<String, Vec<PodInfo>>,
     /// Namespace whose data is being fetched. Trails the selection by
     /// [`fetch::SETTLE`], so scrolling the list does not load every namespace on the
     /// way.
@@ -173,7 +173,7 @@ pub struct App {
     /// Namespace that `resources` belong to.
     pub resources_ns: Option<String>,
     pub resources_gen: u64,
-    pub selected_workload: Option<WorkloadInfo>,
+    pub selected_workload: Option<PodInfo>,
     /// The Istio resource open in the detail view. Takes precedence over
     /// `selected_workload`, which stays selected underneath.
     pub selected_resource: Option<IstioResource>,

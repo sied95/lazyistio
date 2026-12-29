@@ -1,6 +1,6 @@
 //! Gathers what [`crate::mesh::inbound`] needs: who sends traffic to a pod.
 
-use super::pods::{WorkloadInfo, pod_facts, pods_anywhere, proxy_container_image};
+use super::pods::{PodInfo, pod_facts, pods_anywhere, proxy_container_image};
 use super::proxy::fetch_route_dump;
 use super::resources::{get_networking, list_kind, to_map};
 use crate::mesh::gateway;
@@ -16,7 +16,7 @@ use std::time::Duration;
 /// are looked for in `places`.
 pub async fn fetch_inbound(
     client: Client,
-    workload: WorkloadInfo,
+    workload: PodInfo,
     places: Vec<String>,
     admin_port: u16,
 ) -> Inbound {

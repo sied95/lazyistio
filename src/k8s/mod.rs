@@ -26,7 +26,7 @@ pub use istioctl::{
 };
 pub use istiod::{fetch_control_plane, fetch_registry, fetch_sync};
 pub use namespaces::{Injection, NamespaceInfo, NamespaceLabels};
-pub use pods::{PodSnapshot, WorkloadInfo, highlight_missing_sidecar, watch_pods};
+pub use pods::{PodInfo, PodSnapshot, highlight_missing_sidecar, watch_pods};
 pub use proxy::{fetch_config_dump, fetch_log_level, fetch_recent_logs};
 pub use resources::{
     IstioResource, Skipped, fetch_authorization_policies, fetch_istio_resources,

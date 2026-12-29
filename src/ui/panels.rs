@@ -7,7 +7,7 @@ use super::text::{
 };
 use super::theme;
 use crate::app::{App, ClusterState, Focus};
-use crate::k8s::{self, Injection, WorkloadInfo};
+use crate::k8s::{self, Injection, PodInfo};
 use crate::mesh::xds::SyncStatus;
 use crate::palette;
 use ratatui::Frame;
@@ -178,7 +178,7 @@ pub(super) fn render_workloads(frame: &mut Frame, app: &mut App, area: Rect) {
 /// terminals without color.
 pub(super) fn workload_status(
     app: &App,
-    w: &WorkloadInfo,
+    w: &PodInfo,
     sync: Option<&SyncStatus>,
 ) -> (String, Color, bool) {
     if !w.has_sidecar {

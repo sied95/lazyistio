@@ -18,8 +18,8 @@ use crate::app::{
 use crate::commands::Outcome;
 use crate::config::{self, Finding, Setting};
 use crate::k8s::{
-    self, ClusterInfo, Injection, IstioResource, IstiodProbe, NamespaceInfo, SimulationEvidence,
-    WorkloadInfo,
+    self, ClusterInfo, Injection, IstioResource, IstiodProbe, NamespaceInfo, PodInfo,
+    SimulationEvidence,
 };
 use crate::mesh::analyze::{AnalyzeMessage, Severity};
 use crate::mesh::authz::AuthzPolicy;
@@ -42,8 +42,8 @@ use ratatui::text::Line;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-fn workload(name: &str, sa: &str, has_sidecar: bool) -> WorkloadInfo {
-    WorkloadInfo {
+fn workload(name: &str, sa: &str, has_sidecar: bool) -> PodInfo {
+    PodInfo {
         namespace: "default".into(),
         name: name.into(),
         has_sidecar,
@@ -1287,7 +1287,7 @@ async fn mtls_tab_points_out_what_is_wrong() {
 fn simulated(
     policies: Vec<Value>,
     peer_auth: Vec<Value>,
-    through: Option<WorkloadInfo>,
+    through: Option<PodInfo>,
 ) -> SimulationEvidence {
     let mut relay = workload("cart-service-1", "relay", true);
     relay.ip = "10.1.2.3".into();
@@ -1310,8 +1310,8 @@ fn simulated(
     }
 }
 
-fn ingress() -> WorkloadInfo {
-    WorkloadInfo {
+fn ingress() -> PodInfo {
+    PodInfo {
         namespace: "istio-ingress".into(),
         ..workload("ingress-7d4-abcde", "ingress", true)
     }
@@ -2982,7 +2982,7 @@ async fn services_of_another_cluster() {
         ..Default::default()
     };
     view.endpoints.push(endpoint("34.1.2.3", 15443));
-    let simulate = |app: &mut App, text: &str, pods: Result<Vec<WorkloadInfo>, String>| {
+    let simulate = |app: &mut App, text: &str, pods: Result<Vec<PodInfo>, String>| {
         press(app, &format!(":simulate\n{}{text}\n", "\x08".repeat(90)));
         let id = app.request_id();
         let mut evidence = simulated(vec![], vec![], None);

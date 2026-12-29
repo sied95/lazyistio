@@ -3,7 +3,7 @@
 
 use super::events::AppEvent;
 use super::{App, Focus, Prompt, PromptKind};
-use crate::k8s::{self, SimulationEvidence, WorkloadInfo};
+use crate::k8s::{self, PodInfo, SimulationEvidence};
 use crate::mesh::authz::{self, Call, Decision, Peer};
 use crate::mesh::envoy::RouteRow;
 use crate::mesh::gateway::{self, Scenario, Server};
@@ -593,7 +593,7 @@ impl App {
         &self,
         evidence: &SimulationEvidence,
         source: &Peer,
-        pod: &WorkloadInfo,
+        pod: &PodInfo,
         request: &Request,
         port: Option<u32>,
         any_caller: bool,
