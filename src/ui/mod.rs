@@ -22,6 +22,7 @@ mod simulation;
 mod splash;
 mod text;
 mod theme;
+mod update;
 mod whereis;
 mod xds;
 
@@ -33,6 +34,7 @@ use self::panels::{cluster_lines, render_namespaces, render_resources, render_wo
 use self::prompt::{render_hints, render_prompt};
 use self::splash::render_splash;
 use self::text::panel;
+use self::update::{new_version, render_update};
 use crate::app::{App, Focus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
@@ -75,7 +77,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         commands_area,
     ] = Layout::vertical(heights.map(Constraint::Length)).areas(left);
 
-    let block = panel("Cluster", "", app.focus == Focus::Cluster);
+    let block = panel("Cluster", new_version(app), app.focus == Focus::Cluster);
     frame.render_widget(Paragraph::new(cluster).block(block), cluster_area);
     render_namespaces(frame, app, ns_area);
     render_workloads(frame, app, workloads_area);
@@ -85,6 +87,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match &app.prompt {
         Some(prompt) => render_prompt(frame, app, prompt, main, help),
         None => render_hints(frame, app, help),
+    }
+    if let Some(stage) = &app.update.stage {
+        render_update(frame, stage, main);
     }
 }
 

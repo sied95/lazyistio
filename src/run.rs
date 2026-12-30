@@ -6,6 +6,7 @@ use crate::clipboard::{self, Sent};
 use crate::config;
 use crate::k8s::{self, Connection};
 use crate::ui::{self, Copyable};
+use crate::update;
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::DefaultTerminal;
 use std::time::{Duration, Instant};
@@ -20,6 +21,9 @@ pub async fn run(terminal: &mut DefaultTerminal, cluster: Connection) -> anyhow:
         app.load_config(path);
     }
     app.spawn_discover();
+    if update::may_look() {
+        app.look_for_update();
+    }
 
     let mut dirty = true;
 

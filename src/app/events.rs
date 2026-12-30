@@ -1,7 +1,7 @@
 //! Takes in what the background tasks send.
 
 use super::loaded::Ticket;
-use super::{App, ClusterState, OpenPod, RegistryReading, Resources};
+use super::{App, ClusterState, OpenPod, RegistryReading, Resources, Stage};
 use crate::commands::Outcome;
 use crate::config::Detected;
 use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo};
@@ -14,6 +14,7 @@ use crate::mesh::inbound::Inbound;
 use crate::mesh::istiod::Reading;
 use crate::mesh::proxy_log::Level;
 use crate::mesh::xds::ProxyStatus;
+use crate::update::Version;
 use ratatui::widgets::ListState;
 use std::time::Duration;
 
@@ -73,6 +74,9 @@ pub enum AppEvent {
         id: u64,
         diagnosis: Diagnosis,
     },
+    NewVersion(Version),
+    /// For the `:update` window.
+    Update(Ticket, Stage),
 }
 
 impl App {
@@ -353,6 +357,8 @@ impl App {
                 self.sync
                     .receive(ticket, result.map(|(proxies, _)| proxies));
             }
+            AppEvent::NewVersion(version) => self.update.available = Some(version),
+            AppEvent::Update(ticket, stage) => self.receive_update(ticket, stage),
             AppEvent::ProxyStatus(ticket, result) => {
                 self.sync.receive(ticket, result);
             }

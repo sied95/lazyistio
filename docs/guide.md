@@ -63,6 +63,7 @@ or `xsel` on X11. Over SSH, or without any of them, the text goes to the termina
 | `:analyze`                  | what `istioctl analyze` finds in the namespace |
 | `:istiod`                   | health of the control plane                   |
 | `:config`                   | settings for the current cluster              |
+| `:update`                   | new version of lazyistio, if there is one     |
 | `:commands` `:refresh` `:q` | command log, refresh, quit                  |
 
 `Tab` completes, `↑`/`↓` pick a suggestion, and `Enter` on a partial name goes

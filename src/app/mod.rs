@@ -13,6 +13,7 @@ mod open;
 mod open_pod;
 mod settings;
 mod simulate;
+mod update;
 mod view;
 mod whereis;
 
@@ -28,6 +29,7 @@ pub use help::{PAGES, Page};
 pub use loaded::{Loaded, State};
 pub use open_pod::OpenPod;
 pub use simulate::{Gate, Reach, Simulation};
+pub use update::{Stage, Update, percent};
 pub use view::{Place, Remote};
 pub use whereis::{RegistryReading, WhereIs};
 
@@ -197,6 +199,7 @@ pub struct App {
     /// Help about the screen, on top of everything.
     pub help: Option<Help>,
     pub prompt: Option<Prompt>,
+    pub update: Update,
     pub detail_scroll: u16,
     /// Routes shows what comes in instead of what goes out.
     pub show_inbound: bool,
@@ -273,6 +276,7 @@ impl App {
             explain: Explain::default(),
             help: None,
             prompt: None,
+            update: Update::default(),
             detail_scroll: 0,
             show_inbound: false,
             analyze: Loaded::default(),

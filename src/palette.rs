@@ -56,6 +56,8 @@ pub enum Command {
     Gateways,
     Config,
     Refresh,
+    /// Look for a newer version of lazyistio, and install it.
+    Update,
     Quit,
 }
 
@@ -78,7 +80,7 @@ pub struct Suggestion {
 }
 
 /// `(name, other names, description)` of the commands that are not kinds.
-const COMMANDS: [(&str, &[&str], &str); 22] = [
+const COMMANDS: [(&str, &[&str], &str); 23] = [
     ("ns", &["namespace", "namespaces", "n"], "go to a namespace"),
     ("pods", &["pod", "po", "workloads", "wl"], "workloads"),
     ("all", &["resources"], "all resource kinds"),
@@ -124,6 +126,7 @@ const COMMANDS: [(&str, &[&str], &str); 22] = [
         "lazyistio settings for this cluster",
     ),
     ("refresh", &["reload"], "reload all data"),
+    ("update", &["upgrade"], "new version of lazyistio"),
     ("quit", &["q", "exit"], "close the application"),
 ];
 
@@ -245,6 +248,7 @@ pub fn parse(input: &str, names: &Names) -> Result<Command, String> {
         (Some("commands"), _) => Command::Log,
         (Some("config"), _) => Command::Config,
         (Some("refresh"), _) => Command::Refresh,
+        (Some("update"), _) => Command::Update,
         (Some("quit"), _) => Command::Quit,
         // Not a command: a namespace on its own is enough.
         _ => match namespace(first) {

@@ -13,7 +13,7 @@ use super::text::{truncate, truncate_pod, wrap_line};
 use super::{left_heights, render};
 use crate::app::{
     ACCESS_TAB, App, AppEvent, ClusterState, Focus, LOGS_TAB, Loaded, MTLS_TAB, OpenPod, PAGES,
-    Page, Reach, RegistryReading, State, XDS_TAB, page_of,
+    Page, Reach, RegistryReading, Stage, State, XDS_TAB, page_of,
 };
 use crate::commands::Outcome;
 use crate::config::{self, Finding, Setting};
@@ -34,6 +34,7 @@ use crate::mesh::pushed::Kind;
 use crate::mesh::registry::Registry;
 use crate::mesh::time;
 use crate::mesh::xds::{ProxyStatus, SyncStatus};
+use crate::update::{ByHand, How, Offer, Step, Version};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -334,6 +335,11 @@ fn draw(app: &mut App, w: u16, h: u16) -> String {
     let buffer = terminal.backend().buffer();
     if let Ok(dir) = std::env::var("LAZYISTIO_SHOTS") {
         let what = match &app.selected_resource {
+            _ if app.update.stage.is_some() => {
+                let stage = format!("{:?}", app.update.stage.as_ref().unwrap());
+                let words = stage.split(|c: char| !c.is_alphanumeric());
+                format!("update-{}", words.take(1).collect::<String>())
+            }
             _ if app.prompt.is_some() => "Prompt".to_string(),
             _ if app.help.is_some() => {
                 let help = app.help.as_ref().unwrap();
@@ -3678,4 +3684,106 @@ async fn analysis_marks_the_resources(
     assert_eq!(app.visible_messages().len(), 1);
     press(&mut app, "\x1b\x1b");
     assert!(!app.analysis.open && app.analyze.value().is_some());
+}
+
+fn offer(how: How) -> Offer {
+    Offer {
+        version: Version::parse("v9.1.0").unwrap(),
+        path: "/home/ana/.local/bin/lazyistio".into(),
+        how,
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_update_is_offered_and_installed(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = app();
+    assert!(!draw(&mut app, w, h).contains(":update"));
+    app.apply(AppEvent::NewVersion(Version::parse("v9.1.0").unwrap()));
+    row(&draw(&mut app, w, h), "↑ v9.1.0 :update");
+
+    let size = Some(5_300_000);
+    app.show_update(Stage::Offered(offer(How::Here { size })));
+    let screen = draw(&mut app, w, h);
+    row(&screen, "→ v9.1.0   5.3 MB");
+    row(&screen, "/home/ana/.local/bin/lazyistio");
+    row(&screen, "enter install");
+
+    let step = Step::Download {
+        done: 3_392_000,
+        total: size,
+    };
+    app.show_update(Stage::Installing(offer(How::Here { size }), step));
+    let screen = draw(&mut app, w, h);
+    assert!(row(&screen, "● download").contains("░  64%"), "{screen}");
+    row(&screen, "○ checksum");
+
+    // It is too late to stop it while the file is being replaced.
+    app.show_update(Stage::Installing(offer(How::Here { size }), Step::Install));
+    assert!(!press(&mut app, "\x1bq"));
+    let screen = draw(&mut app, w, h);
+    row(&screen, "✓ checksum");
+    row(&screen, "● install");
+
+    app.show_update(Stage::Installed(Version::parse("v9.1.0").unwrap()));
+    row(&draw(&mut app, w, h), "✓ Updated to v9.1.0");
+    press(&mut app, "\x1b");
+    assert!(app.update.stage.is_none());
+    row(&draw(&mut app, w, h), "✓ v9.1.0 on restart");
+    // Not offered twice.
+    press(&mut app, ":update\n");
+    row(&draw(&mut app, w, h), "✓ Updated to v9.1.0");
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_update_that_fails_says_that_nothing_changed(
+    #[values((80, 24), (120, 36))] (w, h): (u16, u16),
+) {
+    let mut app = app();
+    let how = How::Here { size: Some(5) };
+    let error = "the checksum of lazyistio-Darwin-arm64.tar.gz does not match";
+    app.show_update(Stage::Failed(
+        Some((offer(how), Step::Verify)),
+        error.to_string(),
+    ));
+    let screen = draw(&mut app, w, h);
+    row(&screen, "✓ download");
+    row(&screen, "✗ checksum");
+    row(&screen, "Nothing was changed");
+    row(&screen, "enter try again");
+}
+
+#[tokio::test]
+async fn what_something_else_installed_is_not_replaced() {
+    let mut app = app();
+    app.show_update(Stage::Offered(offer(How::ByHand(ByHand {
+        why: "Homebrew installed it.".to_string(),
+        command: "brew upgrade lazyistio".to_string(),
+    }))));
+    let screen = draw(&mut app, 80, 24);
+    row(&screen, "Homebrew installed it. To update it:");
+    row(&screen, "brew upgrade lazyistio");
+    assert!(!screen.contains("enter install"));
+    press(&mut app, "\n");
+    assert!(matches!(app.update.stage, Some(Stage::Offered(_))));
+    press(&mut app, "y");
+    assert!(app.copy_requested);
+    assert_eq!(copyable(&app).unwrap().text, "brew upgrade lazyistio");
+}
+
+#[tokio::test]
+async fn an_update_that_was_cancelled_stays_closed() {
+    let mut app = app();
+    app.show_update(Stage::Looking);
+    row(&draw(&mut app, 80, 24), "Looking for a new version");
+    press(&mut app, "\x1b");
+    app.show_update(Stage::UpToDate);
+    row(&draw(&mut app, 80, 24), "✓ lazyistio is up to date");
+    // The keys of the panels behind it do nothing.
+    press(&mut app, ":s?");
+    assert!(app.prompt.is_none() && app.help.is_none());
+    assert!(press(&mut app, "q"));
 }

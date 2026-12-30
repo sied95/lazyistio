@@ -192,6 +192,7 @@ impl App {
         match command {
             Command::Quit => return Ok(true),
             Command::Refresh => self.refresh(),
+            Command::Update => self.open_update(),
             Command::Log => self.focus = Focus::Commands,
             Command::Config => {
                 self.uncover();
@@ -430,6 +431,9 @@ impl App {
     /// Handle a key press. True quits the app.
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
         self.notice = None;
+        if self.update.stage.is_some() {
+            return self.on_update_key(key);
+        }
         if self.prompt.is_some() {
             return self.on_prompt_key(key);
         }

@@ -9,6 +9,7 @@ mod mesh;
 mod palette;
 mod run;
 mod ui;
+mod update;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -27,7 +28,10 @@ It connects to the current context of the kubeconfig (KUBECONFIG, or
 ~/.kube/config), and only reads. Press ? inside for the keys.
 
 Requires a cluster you can read. Optional: istioctl on the PATH, for
-:analyze.";
+:analyze.
+
+When it starts, it asks GitHub if there is a new version. To turn that off, set
+LAZYISTIO_NO_UPDATE_CHECK=1.";
 
 #[tokio::main]
 async fn main() -> ExitCode {

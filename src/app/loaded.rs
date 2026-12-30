@@ -32,7 +32,7 @@ pub enum State<T> {
 pub struct Ticket(u64);
 
 impl Ticket {
-    fn next() -> Self {
+    pub(super) fn next() -> Self {
         static LAST: AtomicU64 = AtomicU64::new(0);
         Self(LAST.fetch_add(1, Ordering::Relaxed))
     }
