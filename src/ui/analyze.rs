@@ -9,6 +9,7 @@ use super::theme;
 use crate::app::App;
 use crate::app::State;
 use crate::mesh::analyze::{AnalyzeMessage, Severity, explain_code};
+use crate::mesh::migration::advice;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
@@ -22,11 +23,24 @@ pub(super) fn severity(s: Severity) -> (&'static str, Color) {
 
 pub(super) fn analyze_view(app: &App, max: usize) -> TableView {
     let only = |line: Line<'static>| (wrap_line(line, max), Vec::new(), None, Vec::new());
+    let migration = app.analysis.migration;
     let all = match app.analyze.state() {
+        _ if migration => match &app.analysis.findings {
+            Some(all) => all,
+            None => return only(hint("reading the resources of the namespace…")),
+        },
         State::Ready(all) => all,
         State::Failed(error) => return only(error_line(error)),
         State::Idle | State::Loading => return only(hint("running istioctl analyze…")),
     };
+    if all.is_empty() && migration {
+        let mut head = migration_notes(app, max);
+        head.push(Line::from(fg(
+            "● nothing here needs a change for ambient mode",
+            theme::GREEN,
+        )));
+        return (head, Vec::new(), None, Vec::new());
+    }
     if all.is_empty() {
         return only(Line::from(fg("● no issues found", theme::GREEN)));
     }
@@ -53,12 +67,17 @@ pub(super) fn analyze_view(app: &App, max: usize) -> TableView {
             String::new()
         }
     };
-    let head = vec![heading(format!(
+    let mut head = if migration {
+        migration_notes(app, max)
+    } else {
+        Vec::new()
+    };
+    head.push(heading(format!(
         "  {}{gap}{}{}",
         cell("RESOURCE", names),
         cell("CODE", codes),
         message("MESSAGE")
-    ))];
+    )));
     let body = messages
         .iter()
         .map(|m| {
@@ -75,6 +94,21 @@ pub(super) fn analyze_view(app: &App, max: usize) -> TableView {
         .collect();
     let foot = vec![dashed_box(message_lines(messages[at]), max)];
     (head, body, Some(at..at + 1), foot)
+}
+
+/// What the check does not cover.
+fn migration_notes(app: &App, max: usize) -> Lines {
+    let mut notes = Vec::new();
+    if let Some(e) = &app.resources_err {
+        let text = format!("▲ incomplete result: {e}");
+        notes.extend(wrap_line(Line::from(fg(text, theme::YELLOW)), max));
+    }
+    let root = &app.profile.root_namespace;
+    if app.selected_namespace() != Some(root) {
+        let text = format!("resources of {root} apply here too: run it there as well");
+        notes.extend(wrap_line(hint(text), max));
+    }
+    notes
 }
 
 /// `VS reviews` for `VirtualService default/reviews`.
@@ -102,7 +136,11 @@ pub(super) fn message_lines(m: &AnalyzeMessage) -> Lines {
         )),
         Line::from(m.message.clone()),
         Line::from(fg(
-            format!("{}  {}", m.code, explain_code(&m.code)),
+            format!(
+                "{}  {}",
+                m.code,
+                advice(&m.code).unwrap_or_else(|| explain_code(&m.code))
+            ),
             theme::GRAY,
         )),
     ]

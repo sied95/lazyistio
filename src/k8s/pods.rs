@@ -1,6 +1,6 @@
 //! Pods, listed and watched.
 
-use super::namespaces::{Injection, is_injected};
+use super::namespaces::{DATAPLANE_AMBIENT, Injection, LABEL_DATAPLANE_MODE, is_injected};
 use super::resources::to_map;
 use crate::mesh::diagnose::PodFacts;
 use anyhow::Result;
@@ -13,6 +13,52 @@ use std::time::Duration;
 
 /// The sidecar. Its image tag carries the version of the proxy.
 pub(super) const ISTIO_PROXY_CONTAINER: &str = "istio-proxy";
+
+/// Written by istio-cni on the pods whose traffic goes through ztunnel.
+const REDIRECTION: &str = "ambient.istio.io/redirection";
+/// Tells apart what Istio deploys for a Gateway.
+const MANAGED: &str = "gateway.istio.io/managed";
+/// Istio labels the pods it deploys for a Gateway with its name.
+pub(super) const GATEWAY_NAME: &str = "gateway.networking.k8s.io/gateway-name";
+const MANAGED_WAYPOINT: &str = "istio.io-mesh-controller";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Redirection {
+    #[default]
+    No,
+    /// Set up in the pod, and not known to ztunnel yet.
+    Pending,
+    Enabled,
+}
+
+/// How a pod takes part in ambient mode, as read from it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Enrolment {
+    pub redirection: Redirection,
+    pub host_network: bool,
+    /// It ran to its end: it takes no traffic.
+    pub finished: bool,
+    /// It waits for a node, or for its network.
+    pub starting: bool,
+    pub node: String,
+}
+
+/// What carries the traffic of a pod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataPlane {
+    Sidecar,
+    /// The ztunnel of its node.
+    Ambient,
+    /// On its way to be ambient.
+    Pending,
+    /// Asked to be ambient, and it has no network yet.
+    Starting,
+    /// Asked to be ambient, and it is not.
+    NotEnrolled,
+    /// Asked to be ambient, which pods on the network of the node cannot be.
+    HostNetwork,
+    Outside,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadInfo {
@@ -27,6 +73,7 @@ pub struct WorkloadInfo {
     pub labels: BTreeMap<String, String>,
     /// Pod IP, empty until it is assigned.
     pub ip: String,
+    pub enrolment: Enrolment,
 }
 
 /// Labels a controller adds to tell the pods of one workload apart.
@@ -48,6 +95,42 @@ impl WorkloadInfo {
             .filter_map(|key| self.labels.get(*key))
             .find_map(|hash| Some(self.name.split_once(&format!("-{hash}-"))?.0))
             .unwrap_or(&self.name)
+    }
+
+    /// The annotation tells what is in effect; labels, of the pod and then of
+    /// the namespace (`ns_ambient`), only what was asked for.
+    pub fn data_plane(&self, ns_ambient: bool) -> DataPlane {
+        if self.has_sidecar {
+            return DataPlane::Sidecar;
+        }
+        match self.enrolment.redirection {
+            Redirection::Enabled => return DataPlane::Ambient,
+            Redirection::Pending => return DataPlane::Pending,
+            Redirection::No => {}
+        }
+        let asked = self
+            .labels
+            .get(LABEL_DATAPLANE_MODE)
+            .map_or(ns_ambient, |mode| mode == DATAPLANE_AMBIENT);
+        if !asked || self.enrolment.finished {
+            DataPlane::Outside
+        } else if self.enrolment.host_network {
+            DataPlane::HostNetwork
+        } else if self.enrolment.starting {
+            DataPlane::Starting
+        } else {
+            DataPlane::NotEnrolled
+        }
+    }
+
+    /// Name of the Gateway this pod was deployed for.
+    pub fn gateway_name(&self) -> Option<&str> {
+        let name = self.labels.get(GATEWAY_NAME);
+        name.map(String::as_str)
+    }
+
+    pub fn is_waypoint(&self) -> bool {
+        self.labels.get(MANAGED).map(String::as_str) == Some(MANAGED_WAYPOINT)
     }
 }
 
@@ -95,6 +178,29 @@ pub fn workload_from_pod(pod: &Pod) -> WorkloadInfo {
             .as_ref()
             .and_then(|s| s.pod_ip.clone())
             .unwrap_or_default(),
+        enrolment: enrolment(pod),
+    }
+}
+
+fn enrolment(pod: &Pod) -> Enrolment {
+    let annotation = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(REDIRECTION));
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    let spec = pod.spec.as_ref();
+    Enrolment {
+        redirection: match annotation.map(String::as_str) {
+            Some("enabled") => Redirection::Enabled,
+            Some("pending") => Redirection::Pending,
+            _ => Redirection::No,
+        },
+        host_network: spec.and_then(|s| s.host_network).unwrap_or(false),
+        finished: matches!(phase, Some("Succeeded" | "Failed")),
+        starting: phase == Some("Pending")
+            && pod.status.as_ref().is_none_or(|s| s.pod_ip.is_none()),
+        node: spec.and_then(|s| s.node_name.clone()).unwrap_or_default(),
     }
 }
 
@@ -115,25 +221,57 @@ pub fn highlight_missing_sidecar(injection: &Injection, has_sidecar: bool, ambie
     !ambient && is_injected(injection) && !has_sidecar
 }
 
-/// Pods with these labels, wherever they are. Without access to the whole
-/// cluster, only the ones in `near`: gateways usually run next to their Gateway.
+/// The same as [`pods_in_reach`], when it does not matter what is out of it.
 pub(super) async fn pods_anywhere(
     client: &Client,
     labels: &str,
     near: &str,
 ) -> Result<Vec<Pod>, String> {
+    let found = pods_in_reach(client, labels, near).await;
+    found.map(|(pods, _)| pods)
+}
+
+/// Pods with these labels, wherever they are. Without access to the whole
+/// cluster, only the ones in `near`, and why: gateways usually run next to their Gateway.
+pub(super) async fn pods_in_reach(
+    client: &Client,
+    labels: &str,
+    near: &str,
+) -> Result<(Vec<Pod>, Option<String>), String> {
+    list_pods(client, ListParams::default().labels(labels), near).await
+}
+
+/// The ztunnel of a node, or more while one replaces another. A big cluster has
+/// thousands of nodes: the others are not asked for.
+pub(super) async fn ztunnels_on(
+    client: &Client,
+    node: &str,
+    near: &str,
+) -> Result<Vec<Pod>, String> {
+    let on_node = format!("spec.nodeName={node}");
+    let query = ListParams::default().labels("app=ztunnel").fields(&on_node);
+    let found = list_pods(client, query, near).await;
+    found.map(|(pods, _)| pods)
+}
+
+async fn list_pods(
+    client: &Client,
+    query: ListParams,
+    near: &str,
+) -> Result<(Vec<Pod>, Option<String>), String> {
+    let labels = query.label_selector.clone().unwrap_or_default();
     // Answering from the API server's cache keeps this cheap on big clusters.
-    let query = ListParams::default().labels(labels).match_any();
+    let query = query.match_any();
     let everywhere: Api<Pod> = Api::all(client.clone());
-    let list = match everywhere.list(&query).await {
-        Ok(list) => Ok(list),
-        Err(_) => {
+    let why = |e: kube::Error| format!("unable to list pods with {labels}: {e}");
+    match everywhere.list(&query).await {
+        Ok(list) => Ok((list.items, None)),
+        Err(e) => {
             let near: Api<Pod> = Api::namespaced(client.clone(), near);
-            near.list(&query).await
+            let list = near.list(&query).await.map_err(why)?;
+            Ok((list.items, Some(why(e))))
         }
-    };
-    list.map(|l| l.items)
-        .map_err(|e| format!("unable to list pods with {labels}: {e}"))
+    }
 }
 
 /// Pods of one namespace, as sent by [`watch_pods`].

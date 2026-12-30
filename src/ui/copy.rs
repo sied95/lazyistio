@@ -1,6 +1,7 @@
 //! What `y` copies.
 
 use super::access::access_lines;
+use super::ambient::ambient_lines;
 use super::analyze::message_lines;
 use super::detail::{detail_body, home_namespace};
 use super::explain::{explain_body, explain_list};
@@ -166,7 +167,11 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
             app.log_lines().get(app.log_cursor()?)?.to_string(),
         );
     }
-    app.selected_workload.as_ref()?;
+    let w = app.selected_workload.as_ref()?;
+    if app.is_ambient(w) && !app.showing_inbound() && !app.on_access_tab() {
+        app.ztunnel.value()?;
+        return copy("report of ztunnel", plain(&detail_body(app, 400)));
+    }
     if app.on_routes_tab() {
         let (rows, at) = app.table_rows();
         let item = rows.get(at)?;
@@ -175,6 +180,14 @@ pub(super) fn copy_detail(app: &App) -> Option<Copyable> {
             "route path",
             plain(&path_lines(app, item, first, usize::MAX, true)),
         );
+    }
+    if app.on_access_tab()
+        && let Some(w) = &app.selected_workload
+        && app.has_ways(w)
+    {
+        let (report, _) = app.ambient_report()?;
+        let lines = ambient_lines(app, &report, app.access_cursor);
+        return (!lines.is_empty()).then(|| copy("access rule", plain(&lines)))?;
     }
     if app.on_access_tab() {
         let (report, _) = app.access_report()?;

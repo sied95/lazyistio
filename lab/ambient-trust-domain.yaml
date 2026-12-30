@@ -1,0 +1,17 @@
+# Apart from the rest: Istio 1.29 does not know the attribute, and refuses it.
+# By ztunnel, which gets it from Istio 1.30.9, 1.31.5 and 1.32.1 on: before, the
+# rule is dropped, and nobody gets in.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: trusted-domain
+  namespace: direct
+spec:
+  selector:
+    matchLabels:
+      app: trusted
+  action: ALLOW
+  rules:
+    - when:
+        - key: source.trustDomain
+          values: [cluster.local]

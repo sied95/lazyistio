@@ -48,6 +48,26 @@ fn virtual_service(vs: &Value) -> String {
     }
 }
 
+/// `reviews → v1 80% · v3 20%`, by name of the Services.
+fn api_route(route: &Value) -> String {
+    let rules = items(&route["spec"]["rules"]);
+    let to: Vec<String> = rules
+        .flat_map(|r| items(&r["backendRefs"]))
+        .map(|b| {
+            let name = b["name"].as_str().unwrap_or("?");
+            match b["weight"].as_u64() {
+                Some(weight) => format!("{name} {weight}"),
+                None => name.to_string(),
+            }
+        })
+        .collect();
+    if to.is_empty() {
+        name(route).to_string()
+    } else {
+        format!("{} → {}", name(route), to.join(" · "))
+    }
+}
+
 /// `reviews  subsets v1 v2 v3`
 fn destination_rule(dr: &Value) -> String {
     let name = name_or(dr, &dr["spec"]["host"]);
@@ -82,6 +102,22 @@ pub fn summarize_resource(kind: &str, resource: &Value) -> String {
         "VirtualService" => virtual_service(resource),
         "DestinationRule" => destination_rule(resource),
         "Gateway" => gateway(resource),
+        "KubernetesGateway" => {
+            let listener = &spec["listeners"][0];
+            let host = listener["hostname"].as_str().unwrap_or("*");
+            let port = listener["port"].as_u64();
+            let port = port.map_or(String::new(), |p| format!(" {host}:{p}"));
+            let class = spec["gatewayClassName"].as_str().unwrap_or("?");
+            format!("{name} {class}{port}")
+        }
+        "HTTPRoute" | "GRPCRoute" => api_route(resource),
+        "RequestAuthentication" => with(spec["jwtRules"][0]["issuer"].as_str()),
+        "WasmPlugin" => with(spec["url"].as_str()),
+        "Telemetry" => {
+            let set = ["accessLogging", "metrics", "tracing"].into_iter();
+            let set: Vec<&str> = set.filter(|k| spec[*k].is_array()).collect();
+            with(Some(set.join(" ").as_str()).filter(|s| !s.is_empty()))
+        }
         "AuthorizationPolicy" => with(spec["action"].as_str().or(Some("ALLOW"))),
         "PeerAuthentication" => {
             let mode = spec["mtls"]["mode"].as_str().unwrap_or("UNSET");
@@ -222,5 +258,25 @@ mod tests {
 
         let sc_none = json!({"metadata": {"name": "empty"}, "spec": {}});
         assert_eq!(summarize_resource("Sidecar", &sc_none), "empty");
+    }
+
+    #[test]
+    fn summarize_the_gateway_api_and_the_rest() {
+        let named = |spec: Value| json!({"metadata": {"name": "a"}, "spec": spec});
+        let route = named(
+            json!({"rules": [{"backendRefs": [{"name": "v1", "weight": 9}, {"name": "v2"}]}]}),
+        );
+        assert_eq!(summarize_resource("HTTPRoute", &route), "a → v1 9 · v2");
+        let gateway = named(json!({"gatewayClassName": "istio", "listeners": [{"port": 80}]}));
+        assert_eq!(
+            summarize_resource("KubernetesGateway", &gateway),
+            "a istio *:80"
+        );
+        let telemetry = named(json!({"tracing": [{}], "accessLogging": [{}]}));
+        assert_eq!(
+            summarize_resource("Telemetry", &telemetry),
+            "a accessLogging tracing"
+        );
+        assert_eq!(summarize_resource("Telemetry", &named(json!({}))), "a");
     }
 }

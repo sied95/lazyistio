@@ -69,22 +69,29 @@ pub struct Report {
 /// `identity`: whether the workload takes mTLS, without which callers have no
 /// identity. `root` is the namespace whose policies apply everywhere.
 pub fn who_can_call(policies: &[AuthzPolicy], target: &Peer, root: &str, identity: bool) -> Report {
-    let mut out = Report {
+    let covering: Vec<_> = policies.iter().filter(|p| p.covers(target, root)).collect();
+    Report {
         attached: policies.iter().filter(|p| p.is_attached()).count(),
-        ..Default::default()
-    };
-    for p in policies.iter().filter(|p| p.covers(target, root)) {
+        ..callers_of(&covering, target.in_mesh, identity)
+    }
+}
+
+/// The same, by policies known to apply to the workload. `enforced`: whether
+/// it is in the mesh.
+pub(super) fn callers_of(policies: &[&AuthzPolicy], enforced: bool, identity: bool) -> Report {
+    let mut out = Report::default();
+    for p in policies {
         let id = format!("{}/{}", p.namespace, p.name);
         let effect = match p.action() {
+            _ if p.only_logs() => {
+                out.audit.push(id);
+                continue;
+            }
             "ALLOW" => {
                 out.allow.push(id.clone());
                 Effect::Allow
             }
             "DENY" => Effect::Deny,
-            "AUDIT" => {
-                out.audit.push(id);
-                continue;
-            }
             _ => Effect::Ask,
         };
         for (i, rule) in objects(p.spec.get("rules")).into_iter().enumerate() {
@@ -106,7 +113,7 @@ pub fn who_can_call(policies: &[AuthzPolicy], target: &Peer, root: &str, identit
     let denied: Vec<Option<String>> = out
         .rows
         .iter()
-        .map(|row| denied_by(row, &out.rows, policies, target, root))
+        .map(|row| denied_by(row, &out.rows, policies, enforced))
         .collect();
     for (row, by) in out.rows.iter_mut().zip(denied) {
         row.blocked = row.blocked.take().or(by.map(Blocked::By));
@@ -144,24 +151,21 @@ pub fn who_can_call(policies: &[AuthzPolicy], target: &Peer, root: &str, identit
 
 /// The DENY policy that refuses whatever this ALLOW row lets in, if one does
 /// for sure.
-fn denied_by(
-    row: &Row,
-    rows: &[Row],
-    policies: &[AuthzPolicy],
-    target: &Peer,
-    root: &str,
-) -> Option<String> {
+fn denied_by(row: &Row, rows: &[Row], policies: &[&AuthzPolicy], enforced: bool) -> Option<String> {
     if row.effect != Effect::Allow {
         return None;
     }
     if let Caller::Workload { namespace, account } = &row.caller {
+        if !enforced {
+            return None;
+        }
         let source = Peer {
             namespace: namespace.clone(),
             service_account: account.clone(),
             in_mesh: true,
             ..Default::default()
         };
-        let denies = authz::access(policies, &source, target, root).denies;
+        let denies = authz::access_by(policies, &source).denies;
         return denies
             .into_iter()
             .find(|m| m.conditions.is_none())
@@ -223,9 +227,14 @@ fn callers(
             .find_map(|key| Some((key, fields.remove(key)?)));
         let rest: Vec<String> = fields.iter().map(|(k, v)| source_text(k, v)).collect();
         let needs_identity = names.is_some()
-            || ["principals", "serviceAccounts", "namespaces"]
-                .iter()
-                .any(|k| fields.contains_key(*k));
+            || [
+                "principals",
+                "serviceAccounts",
+                "namespaces",
+                "trustDomains",
+            ]
+            .iter()
+            .any(|k| fields.contains_key(*k));
         let Some((key, values)) = names else {
             let all_negative = fields.keys().all(|k| k.starts_with("not"));
             let text = if all_negative {
@@ -310,6 +319,8 @@ fn source_text(key: &str, value: &Value) -> String {
         "notServiceAccounts" => format!("except {}", short("serviceAccounts")),
         "notNamespaces" => format!("except {}", short("namespaces")),
         "namespaces" | "serviceAccounts" => format!("only {}", short(key)),
+        "trustDomains" => format!("trust domain {}", inline(value)),
+        "notTrustDomains" => format!("except trust domain {}", inline(value)),
         "ipBlocks" => format!("IP {}", inline(value)),
         "notIpBlocks" => format!("except IP {}", inline(value)),
         "remoteIpBlocks" => format!("client IP {}", inline(value)),
@@ -509,6 +520,17 @@ mod tests {
         let rows = report(&[policy("p", spec)], false).rows;
         assert_eq!(rows[0].blocked, Some(Blocked::NoIdentity));
         assert_eq!(rows[1].blocked, None);
+    }
+
+    #[test]
+    fn a_dry_run_only_logs() {
+        let web = json!({"rules": [{"from": [{"source": {"principals": ["cluster.local/ns/web/sa/front"]}}]}]});
+        let mut deny = policy("dry", json!({"action": "DENY", "rules": [{}]}));
+        deny.dry_run = true;
+        let r = report(&[policy("p", web), deny], true);
+        assert_eq!(r.audit, ["shop/dry"]);
+        assert_eq!(r.rows[0].effect, Effect::Allow);
+        assert_eq!(r.rows[0].blocked, None);
     }
 
     #[test]

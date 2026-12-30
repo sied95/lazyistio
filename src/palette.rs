@@ -3,14 +3,20 @@
 use crate::mesh::explain;
 
 /// Istio kinds as `(tag, kind, other names)`, in display order.
-pub const KINDS: [(&str, &str, &[&str]); 8] = [
+pub const KINDS: [(&str, &str, &[&str]); 14] = [
+    ("HR", "HTTPRoute", &["httproutes"]),
+    ("GR", "GRPCRoute", &["grpcroutes"]),
     ("VS", "VirtualService", &["virtualservices"]),
     ("DR", "DestinationRule", &["destinationrules"]),
     ("GW", "Gateway", &["gateways", "gtw"]),
+    ("KG", "KubernetesGateway", &["kubernetesgateways", "kgw"]),
     ("SE", "ServiceEntry", &["serviceentries"]),
     ("AP", "AuthorizationPolicy", &["authorizationpolicies"]),
     ("PA", "PeerAuthentication", &["peerauthentications"]),
+    ("RA", "RequestAuthentication", &["requestauthentications"]),
     ("SC", "Sidecar", &["sidecars"]),
+    ("TM", "Telemetry", &["telemetries"]),
+    ("WP", "WasmPlugin", &["wasmplugins"]),
     ("EF", "EnvoyFilter", &["envoyfilters"]),
 ];
 
@@ -51,6 +57,8 @@ pub enum Command {
     Where(Option<String>),
     /// What `istioctl analyze` finds in the namespace.
     Analyze,
+    /// What the namespace has to change to go to ambient mode.
+    Migrate,
     /// What a code of Envoy means; without one, the ones in sight.
     Explain(Option<String>),
     Gateways,
@@ -78,7 +86,7 @@ pub struct Suggestion {
 }
 
 /// `(name, other names, description)` of the commands that are not kinds.
-const COMMANDS: [(&str, &[&str], &str); 22] = [
+const COMMANDS: [(&str, &[&str], &str); 23] = [
     ("ns", &["namespace", "namespaces", "n"], "go to a namespace"),
     ("pods", &["pod", "po", "workloads", "wl"], "workloads"),
     ("all", &["resources"], "all resource kinds"),
@@ -106,6 +114,11 @@ const COMMANDS: [(&str, &[&str], &str); 22] = [
         "analyze",
         &["analysis"],
         "problems istioctl finds in the namespace",
+    ),
+    (
+        "migrate",
+        &["ambient", "migration"],
+        "what to change to leave sidecars for ambient mode",
     ),
     (
         "explain",
@@ -231,6 +244,7 @@ pub fn parse(input: &str, names: &Names) -> Result<Command, String> {
         (Some("endpoints"), _) => Command::Tab(2),
         (Some("logs"), _) => Command::Tab(3),
         (Some("analyze"), _) => Command::Analyze,
+        (Some("migrate"), _) => Command::Migrate,
         (Some("access"), _) => Command::Tab(4),
         (Some("mtls"), _) => Command::Tab(5),
         (Some("xds"), _) => Command::Tab(6),

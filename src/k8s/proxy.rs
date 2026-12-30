@@ -42,6 +42,31 @@ pub(super) async fn fetch_route_dump(
     .await
 }
 
+/// Routes of a waypoint, which has them inside its listener.
+pub(super) async fn fetch_waypoint_routes(
+    client: Client,
+    namespace: &str,
+    pod: &str,
+    port: u16,
+) -> Result<serde_json::Value> {
+    let path = "/config_dump?resource=static_route_configs";
+    envoy_admin(client, namespace, pod, port, path).await
+}
+
+/// Names of the clusters of a pod's Envoy.
+pub(super) async fn fetch_cluster_names(
+    client: Client,
+    namespace: &str,
+    pod: &str,
+    port: u16,
+) -> Result<Vec<String>> {
+    let path = "/config_dump?resource=dynamic_active_clusters&mask=cluster.name";
+    let dump = envoy_admin(client, namespace, pod, port, path).await?;
+    let all = dump["configs"].as_array().into_iter().flatten();
+    let names = all.filter_map(|c| c["cluster"]["name"].as_str().map(String::from));
+    Ok(names.collect())
+}
+
 /// Only the listeners, shaped like the section of a full dump.
 pub(super) async fn fetch_listener_dump(
     client: Client,

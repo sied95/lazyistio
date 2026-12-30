@@ -25,21 +25,24 @@ pub use help::page_of;
 #[cfg(test)]
 pub use help::{PAGES, Page};
 pub use loaded::{Loaded, State};
-pub use simulate::{Gate, Reach, Simulation};
+pub use simulate::{AmbientWay, Gate, PodProxy, Reach, Simulation};
 pub use view::{Place, Remote};
 pub use whereis::{RegistryReading, WhereIs};
 
 use crate::commands::CommandLog;
 use crate::config::{Custom, Detected, MeshProfile, Setting};
 use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo, WorkloadInfo};
+use crate::mesh::ambient;
 use crate::mesh::analyze::AnalyzeMessage;
 use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::Diagnosis;
 use crate::mesh::envoy::EnvoyView;
 use crate::mesh::inbound::Inbound;
+use crate::mesh::inbound::Ref;
 use crate::mesh::observability::AccessLog;
 use crate::mesh::pushed::Kind;
 use crate::mesh::xds::ProxyStatus;
+use crate::mesh::ztunnel;
 use anyhow::Result;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
@@ -233,6 +236,12 @@ pub struct App {
     pub access_cursor: usize,
     /// Where `selected_resource` was opened from, if not from its panel.
     pub opened_from: Option<OpenedFrom>,
+    /// The ztunnel of the open pod, in ambient mode.
+    pub ztunnel: Loaded<ztunnel::View>,
+    /// A waypoint that a simulated request goes through, and its pod.
+    pub waypoint: Loaded<(Ref, EnvoyView)>,
+    /// What else enforces policies on the open pod, in ambient mode.
+    pub ambient: Loaded<ambient::Evidence>,
     /// Whether the proxies of the selected namespace are up to date.
     pub sync: Loaded<Vec<ProxyStatus>>,
     /// istiod did not answer: ask `istioctl` until the next refresh.
@@ -319,6 +328,9 @@ impl App {
             access_cursor: 0,
             opened_from: None,
             analysis: Analysis::default(),
+            ztunnel: Loaded::default(),
+            waypoint: Loaded::default(),
+            ambient: Loaded::default(),
             sync: Loaded::default(),
             sync_from_istioctl: false,
             err: None,

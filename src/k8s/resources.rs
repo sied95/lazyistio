@@ -8,6 +8,19 @@ use kube::api::{Api, ListParams};
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
 use std::collections::BTreeMap;
 
+pub(super) const GATEWAY_API: &str = "gateway.networking.k8s.io";
+
+/// Both APIs have a `Gateway`: this is the other one, as Istio names it.
+const KUBERNETES_GATEWAY: &str = "KubernetesGateway";
+
+fn named<'a>(group: &str, kind: &'a str) -> &'a str {
+    if group == GATEWAY_API && kind == "Gateway" {
+        KUBERNETES_GATEWAY
+    } else {
+        kind
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IstioResource {
     pub kind: String,
@@ -21,13 +34,24 @@ pub struct IstioResource {
 impl IstioResource {
     pub fn from_manifest(manifest: serde_json::Value) -> Self {
         let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
-        let kind = text(&manifest["kind"]);
+        let group = text(&manifest["apiVersion"]);
+        let group = group.split('/').next().unwrap_or_default();
+        let kind = named(group, manifest["kind"].as_str().unwrap_or_default()).to_string();
         Self {
             namespace: text(&manifest["metadata"]["namespace"]),
             name: text(&manifest["metadata"]["name"]),
             summary: crate::mesh::istio::summarize_resource(&kind, &manifest),
             kind,
             manifest,
+        }
+    }
+
+    /// What the API calls it.
+    pub fn api_kind(&self) -> &str {
+        if self.kind == KUBERNETES_GATEWAY {
+            "Gateway"
+        } else {
+            &self.kind
         }
     }
 
@@ -53,9 +77,12 @@ pub async fn fetch_istio_resources(
 ) -> Result<(Vec<IstioResource>, Vec<Skipped>)> {
     // (group, kind, plural); versions are in `api_versions`.
     const KINDS: &[(&str, &str, &str)] = &[
+        (GATEWAY_API, "HTTPRoute", "httproutes"),
+        (GATEWAY_API, "GRPCRoute", "grpcroutes"),
         ("networking.istio.io", "VirtualService", "virtualservices"),
         ("networking.istio.io", "DestinationRule", "destinationrules"),
         ("networking.istio.io", "Gateway", "gateways"),
+        (GATEWAY_API, "Gateway", "gateways"),
         ("networking.istio.io", "ServiceEntry", "serviceentries"),
         (
             "security.istio.io",
@@ -67,7 +94,14 @@ pub async fn fetch_istio_resources(
             "PeerAuthentication",
             "peerauthentications",
         ),
+        (
+            "security.istio.io",
+            "RequestAuthentication",
+            "requestauthentications",
+        ),
         ("networking.istio.io", "Sidecar", "sidecars"),
+        ("telemetry.istio.io", "Telemetry", "telemetries"),
+        ("extensions.istio.io", "WasmPlugin", "wasmplugins"),
         ("networking.istio.io", "EnvoyFilter", "envoyfilters"),
     ];
 
@@ -77,7 +111,7 @@ pub async fn fetch_istio_resources(
         let client = &client;
         async move {
             (
-                kind,
+                named(group, kind),
                 list_kind(client, namespace, group, kind, plural).await,
             )
         }
@@ -94,7 +128,11 @@ pub async fn fetch_istio_resources(
     }
     // KINDS is in display order (routing first), so the resources that matter
     // most stay visible when the panel is short.
-    let rank = |r: &IstioResource| KINDS.iter().position(|(_, kind, _)| *kind == r.kind);
+    let rank = |r: &IstioResource| {
+        KINDS
+            .iter()
+            .position(|(group, kind, _)| named(group, kind) == r.kind)
+    };
     out.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
     Ok((out, skipped))
 }
@@ -104,7 +142,13 @@ pub async fn fetch_istio_resources(
 pub(super) fn api_versions(kind: &str) -> &'static [&'static str] {
     match kind {
         "EnvoyFilter" => &["v1alpha3"],
-        "AuthorizationPolicy" | "PeerAuthentication" => &["v1", "v1beta1"],
+        "AuthorizationPolicy" | "PeerAuthentication" | "RequestAuthentication" => {
+            &["v1", "v1beta1"]
+        }
+        "HTTPRoute" => &["v1", "v1beta1"],
+        "GRPCRoute" => &["v1", "v1alpha2"],
+        "Telemetry" => &["v1", "v1alpha1"],
+        "WasmPlugin" => &["v1alpha1"],
         _ => &["v1", "v1beta1", "v1alpha3"],
     }
 }
@@ -230,9 +274,20 @@ pub(super) async fn get_networking(
     plural: &str,
     name: &str,
 ) -> diagnose::Lookup<serde_json::Value> {
+    get_in_group(client, "networking.istio.io", namespace, kind, plural, name).await
+}
+
+pub(super) async fn get_in_group(
+    client: Client,
+    group: &str,
+    namespace: &str,
+    kind: &str,
+    plural: &str,
+    name: &str,
+) -> diagnose::Lookup<serde_json::Value> {
     // A 404 here may mean the object or the API version: try them all.
     for version in api_versions(kind) {
-        let gvk = GroupVersionKind::gvk("networking.istio.io", version, kind);
+        let gvk = GroupVersionKind::gvk(group, version, kind);
         let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
         let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &ar);
         match api.get_opt(name).await {

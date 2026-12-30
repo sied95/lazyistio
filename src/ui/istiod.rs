@@ -6,6 +6,7 @@ use super::text::{
 use super::theme;
 use crate::app::App;
 use crate::mesh::istiod::{self, Level, Metrics, Reading, Replica};
+use crate::mesh::nodes;
 use crate::mesh::time;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -21,6 +22,7 @@ pub(super) fn istiod_view(app: &App, max: usize) -> (Lines, Lines) {
         if state.loading {
             head.push(hint("reading the metrics of istiod…"));
         }
+        head.extend(ambient(app));
         return (Vec::new(), head);
     };
     let new = state
@@ -70,7 +72,29 @@ pub(super) fn istiod_view(app: &App, max: usize) -> (Lines, Lines) {
             }
         }
     }
+    text.extend(ambient(app));
     (head, text)
+}
+
+/// The nodes of ambient mode, which are read on their own.
+fn ambient(app: &App) -> Lines {
+    let mut text = vec![Line::default(), heading("Ambient data plane")];
+    let Some(nodes) = &app.istiod.nodes else {
+        if !app.istiod.loading_nodes || !app.namespaces.iter().any(|n| n.ambient) {
+            return Vec::new();
+        }
+        text.push(hint("reading ztunnel and istio-cni on each node…"));
+        return text;
+    };
+    for (at, what) in nodes::checks(nodes) {
+        let (mark, color) = level(at);
+        let shown = if at > Level::Info { color } else { theme::TEXT };
+        text.push(Line::from(vec![
+            fg(format!("{mark} "), color),
+            fg(what, shown),
+        ]));
+    }
+    text
 }
 
 fn level(level: Level) -> (&'static str, Color) {

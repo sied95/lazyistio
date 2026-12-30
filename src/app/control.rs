@@ -6,6 +6,7 @@ use super::{App, Focus, XDS_TAB};
 use crate::k8s;
 use crate::mesh::describe;
 use crate::mesh::istiod::Reading;
+use crate::mesh::nodes::Nodes;
 use crate::mesh::pushed::{Kind, Pushed, State};
 
 /// A pushed resource opened from the xDS tab.
@@ -50,6 +51,10 @@ pub struct ControlPlane {
     /// The reading before `now`, to tell what is happening from what happened.
     pub before: Option<Reading>,
     pub error: Option<String>,
+    /// Read apart: there can be many, and some may not answer. `None` when
+    /// there is no ambient mode.
+    pub nodes: Option<Nodes>,
+    pub loading_nodes: bool,
 }
 
 impl App {
@@ -157,6 +162,7 @@ impl App {
 
     /// Read the metrics of istiod. Only on request: nothing here is polled.
     pub(super) fn spawn_istiod_fetch(&mut self) {
+        self.spawn_nodes_fetch();
         if self.istiod.loading {
             return;
         }
@@ -180,6 +186,28 @@ impl App {
             },
             AppEvent::ControlPlane,
         );
+    }
+
+    fn spawn_nodes_fetch(&mut self) {
+        if self.istiod.loading_nodes {
+            return;
+        }
+        self.istiod.loading_nodes = true;
+        let client = self.client.clone();
+        let ns = self.profile.istiod_namespace.clone();
+        let command = "kubectl get nodes; kubectl get pods -A -l app=ztunnel -o wide; \
+                       kubectl get pods -A -l k8s-app=istio-cni-node -o wide";
+        self.spawn_logged(
+            (command.to_string(), false),
+            async move { Ok(k8s::fetch_nodes(client, &ns).await) },
+            |_| None,
+            |result| AppEvent::Nodes(result.unwrap_or_default()),
+        );
+    }
+
+    pub(super) fn set_nodes(&mut self, nodes: Option<Nodes>) {
+        self.istiod.loading_nodes = false;
+        self.istiod.nodes = nodes;
     }
 
     pub(super) fn set_control_plane(&mut self, result: anyhow::Result<Reading>) {

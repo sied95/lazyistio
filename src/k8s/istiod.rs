@@ -1,15 +1,19 @@
 //! What istiod says about itself, the services and the proxies.
 
-use super::pods::pod_facts;
+use super::pods::{
+    pod_facts, pods_anywhere, pods_in_reach, proxy_container_image, proxy_version_from_image,
+};
 use super::proxy::http_get;
 use crate::app::RegistryReading;
 use crate::mesh::istiod::{Metrics, Reading, Replica};
+use crate::mesh::nodes::{Agent, NodeAgents, Nodes};
 use crate::mesh::registry::Registry;
 use crate::mesh::xds::{ProxyStatus, parse_syncz};
 use anyhow::{Context, Result, bail};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod, PodStatus};
 use kube::Client;
 use kube::api::{Api, ListParams};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +42,117 @@ pub async fn fetch_control_plane(client: Client, namespace: &str, port: u16) -> 
     Ok(Reading { at, replicas })
 }
 
+/// Of ztunnel; it cannot be changed.
+const ZTUNNEL_METRICS: u16 = 15020;
+
+/// Big clusters have a ztunnel on each of thousands of nodes: only these many
+/// are asked for their metrics, all at once.
+const ASKED: usize = 16;
+
+/// The ztunnel and the istio-cni of each node. `None` when there is no ztunnel,
+/// and so no ambient mode. `near` is the namespace of istiod.
+pub async fn fetch_nodes(client: Client, near: &str) -> Option<Nodes> {
+    let client = &client;
+    let every: Api<Node> = Api::all(client.clone());
+    let query = ListParams::default().match_any();
+    let (ztunnels, cnis, listed) = tokio::join!(
+        pods_anywhere(client, "app=ztunnel", near),
+        pods_in_reach(client, "k8s-app=istio-cni-node", near),
+        every.list_metadata(&query),
+    );
+    let ztunnels = ztunnels.ok().filter(|z| !z.is_empty())?;
+    // They all are in one namespace: finding any is finding all.
+    let (cnis, cni_unread) = match cnis {
+        Ok((pods, why)) => {
+            let why = why.filter(|_| pods.is_empty());
+            (pods, why)
+        }
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let mut out: BTreeMap<String, NodeAgents> = BTreeMap::new();
+    let mut unlisted = None;
+    match listed {
+        Ok(list) => {
+            for name in list.items.into_iter().filter_map(|n| n.metadata.name) {
+                out.entry(name).or_default();
+            }
+        }
+        Err(e) => unlisted = Some(e.to_string()),
+    }
+    let mut agents: Vec<_> = ztunnels.iter().map(|p| (p, agent_of(p))).collect();
+    // One that is not ready is told already.
+    agents.sort_by_key(|(p, agent)| (!agent.ready, node_of(p)));
+    let ask = agents.iter().take(ASKED).filter(|(_, agent)| agent.ready);
+    let ask = ask.map(|(p, agent)| {
+        let ns = p.metadata.namespace.clone();
+        carried(
+            client.clone(),
+            ns.unwrap_or_else(|| near.into()),
+            agent.pod.clone(),
+        )
+    });
+    let mut answers = futures::future::join_all(ask).await.into_iter();
+    for (pod, agent) in agents {
+        let pods = answers.next();
+        let node = out.entry(node_of(pod)).or_default();
+        // While one replaces another, the one that works counts.
+        if node.ztunnel.as_ref().is_none_or(|known| !known.ready) {
+            (node.ztunnel, node.pods) = (Some(agent), pods);
+        }
+    }
+    for pod in &cnis {
+        let agent = agent_of(pod);
+        let node = out.entry(node_of(pod)).or_default();
+        if node.cni.as_ref().is_none_or(|known| !known.ready) {
+            node.cni = Some(agent);
+        }
+    }
+    // One that is not scheduled has no node.
+    let nodes = out.into_iter().filter(|(name, _)| !name.is_empty());
+    let nodes = nodes.map(|(node, agents)| NodeAgents { node, ..agents });
+    Some(Nodes {
+        nodes: nodes.collect(),
+        unlisted,
+        cni_unread,
+    })
+}
+
+/// Pods whose traffic a ztunnel carries, and the ones it is waiting for.
+async fn carried(client: Client, ns: String, name: String) -> Result<(u32, u32), String> {
+    let m = read_metrics(client, &ns, &name, ZTUNNEL_METRICS).await?;
+    let count = |state: &str| m.sum(&format!("workload_manager_{state}_proxy_count"));
+    Ok((count("active") as u32, count("pending") as u32))
+}
+
+async fn read_metrics(client: Client, ns: &str, pod: &str, port: u16) -> Result<Metrics, String> {
+    let get = http_get(client, ns, pod, port, "/metrics");
+    match tokio::time::timeout(Duration::from_secs(10), get).await {
+        Ok(Ok(body)) => Ok(Metrics::parse(&String::from_utf8_lossy(&body))),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("no answer in 10s".to_string()),
+    }
+}
+
+fn restarts_of(status: &PodStatus) -> i32 {
+    let containers = status.container_statuses.iter().flatten();
+    containers.map(|c| c.restart_count).sum()
+}
+
+fn node_of(pod: &Pod) -> String {
+    let node = pod.spec.as_ref().and_then(|s| s.node_name.clone());
+    node.unwrap_or_default()
+}
+
+fn agent_of(pod: &Pod) -> Agent {
+    let image = pod.spec.as_ref().and_then(proxy_container_image);
+    Agent {
+        pod: pod.metadata.name.clone().unwrap_or_default(),
+        restarts: pod.status.as_ref().map_or(0, restarts_of),
+        version: proxy_version_from_image(image),
+        ready: pod_facts(pod.clone()).is_some_and(|f| f.ready),
+    }
+}
+
 async fn read_replica(client: Client, namespace: &str, port: u16, pod: Pod) -> Replica {
     let name = pod.metadata.name.unwrap_or_default();
     let status = pod.status.unwrap_or_default();
@@ -46,26 +161,12 @@ async fn read_replica(client: Client, namespace: &str, port: u16, pod: Pod) -> R
         .iter()
         .flatten()
         .any(|c| c.type_ == "Ready" && c.status == "True");
-    let restarts = status
-        .container_statuses
-        .iter()
-        .flatten()
-        .map(|c| c.restart_count)
-        .sum();
+    let restarts = restarts_of(&status);
     let phase = status.phase.unwrap_or_default();
     let metrics = if phase == "Running" {
-        let get = http_get(client, namespace, &name, port, "/metrics");
-        match tokio::time::timeout(Duration::from_secs(10), get).await {
-            Ok(Ok(body)) => {
-                let metrics = Metrics::parse(&String::from_utf8_lossy(&body));
-                if metrics.is_empty() {
-                    Err("no istiod metrics in the answer".to_string())
-                } else {
-                    Ok(metrics)
-                }
-            }
-            Ok(Err(e)) => Err(format!("{e:#}")),
-            Err(_) => Err("no answer in 10s".to_string()),
+        match read_metrics(client, namespace, &name, port).await {
+            Ok(m) if m.is_empty() => Err("no istiod metrics in the answer".to_string()),
+            read => read,
         }
     } else {
         Err(format!(

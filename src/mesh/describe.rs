@@ -61,7 +61,7 @@ pub fn describe(kind: &str, manifest: &Value) -> Vec<Node> {
             &["action", "selector", "targetRef", "targetRefs", "rules"],
         ),
         "PeerAuthentication" => (peer_authentication(spec), &["selector", "mtls"]),
-        "Sidecar" | "EnvoyFilter" => (
+        "Sidecar" | "EnvoyFilter" | "RequestAuthentication" | "Telemetry" | "WasmPlugin" => (
             vec![scope(spec)],
             &["selector", "workloadSelector", "targetRefs"],
         ),

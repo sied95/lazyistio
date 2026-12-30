@@ -116,7 +116,9 @@ impl Subject {
     }
 
     pub fn virtual_service(&self) -> Option<(String, String)> {
-        self.routes.iter().find_map(|r| r.virtual_service.clone())
+        self.routes
+            .iter()
+            .find_map(|r| r.virtual_service().cloned())
     }
 }
 
@@ -416,9 +418,9 @@ impl Case<'_> {
             "" | "/*" => "all requests",
             m => m.strip_prefix("/* ").unwrap_or(m),
         };
-        match &route.virtual_service {
-            Some((ns, name)) if ns == self.home => format!("VS {name} → {matches}"),
-            Some((ns, name)) => format!("VS {ns}/{name} → {matches}"),
+        match &route.source {
+            Some(s) if s.id.0 == self.home => format!("{} {} → {matches}", s.tag(), s.id.1),
+            Some(s) => format!("{} {}/{} → {matches}", s.tag(), s.id.0, s.id.1),
             None => format!("default route → {matches}"),
         }
     }

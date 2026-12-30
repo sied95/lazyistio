@@ -48,7 +48,8 @@ cluster, and explains it in terms of Istio.
 | Did my change reach this pod? | **xDS**, `7` |
 | Is the service down, or is it the mesh? | `:where reviews` |
 | What does each gateway do, and what does it route? | `:gws` |
-| Is the control plane healthy? | `:istiod` |
+| Is the control plane healthy, and ztunnel on each node? | `:istiod` |
+| What has to change to leave sidecars for ambient mode? | `:migrate` |
 | What does `UH` mean? | `:explain UH` |
 
 ## Highlights
@@ -188,6 +189,9 @@ lazyistio
 kind delete cluster --name lazyistio-lab   # when you are done
 ```
 
+`lab/up.sh --ambient` creates another one, `lazyistio-ambient`, in ambient mode, with three
+nodes and a waypoint.
+
 ## Access to the cluster
 
 lazyistio never creates, changes or deletes anything. It opens port-forwards to read
@@ -198,10 +202,12 @@ not enough:
 | --- | --- | --- |
 | `namespaces` | `list` | the namespaces and their injection |
 | `pods` | `get` `list` `watch` | workloads, kept up to date |
-| `pods/portforward` | `create` | Envoy (15000) and istiod (15014), or [your ports](docs/guide.md#settings-config) |
-| `pods/log` | `get` | the access log of the sidecar |
+| `pods/portforward` | `create` | Envoy and ztunnel (15000), the metrics of ztunnel (15020) and istiod (15014), or [your ports](docs/guide.md#settings-config) |
+| `pods/log` | `get` | the access log of the sidecar, and of ztunnel |
 | `services` `deployments` `configmaps` | `get` `list` | Services, istiod and its mesh config |
 | Istio and Gateway API resources | `get` `list` | routes, policies, gateways |
+| `gatewayclasses` (optional) | `list` | what waypoints are for, in ambient mode |
+| `nodes` (optional) | `list` | nodes without ztunnel or istio-cni, in ambient mode |
 
 Only `namespaces` is essential. Without some of the others it still works, and says
 what is missing. The `istioctl`
@@ -222,15 +228,14 @@ To change any of them, use `:config`: values are kept for each context in
 
 lazyistio is young. It is tested on [these versions of Istio](#versions-of-istio).
 
-- **Ambient mode has limited support.** Ambient namespaces and waypoints are recognized,
-  but the pods have no Envoy of their own to read: Routes, Clusters, Endpoints, Logs and
-  xDS do not work for them, and the simulation does not follow ztunnel or waypoints.
-  Access applies the rules of a sidecar, which can be wrong for HTTP rules enforced by
-  ztunnel, and does not evaluate policies attached with `targetRefs`.
+- **What ambient mode does not show.** ztunnel does not route HTTP and does not count
+  requests, so there is less to see than with a sidecar: its tabs show services,
+  connections and policies. Waypoints on another network, or in another cluster, are not
+  followed.
 - The simulation does not run what an `EnvoyFilter` adds, such as rate limits or Lua,
   nor JWT validation, fault injection, retries and timeouts.
 - The simulation does not read the `Sidecar` resource of the root namespace.
-- Inbound follows VirtualServices, not HTTPRoutes of the Gateway API.
+- Inbound follows VirtualServices, HTTPRoutes and GRPCRoutes, not TCPRoutes or TLSRoutes.
 - Routes and policies of other clusters are not visible: only where services run.
 
 ## Development
@@ -239,6 +244,7 @@ lazyistio is young. It is tested on [these versions of Istio](#versions-of-istio
 cargo run
 cargo test                                 # no cluster needed
 lab/up.sh && cargo test e2e -- --ignored   # the whole app, against the lab cluster
+lab/up.sh --ambient && cargo test live_ambient -- --ignored   # the same in ambient mode
 cargo clippy --all-targets
 ```
 

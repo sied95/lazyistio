@@ -23,11 +23,12 @@ env:
 
 jobs:
   e2e:
-    name: Istio ${{ matrix.istio }}
+    name: Istio ${{ matrix.istio }}, ${{ matrix.mode }}
     strategy:
       fail-fast: false
       matrix:
         istio: ["1.29.10", "1.30.10", "1.31.6", "1.32.2"]
+        mode: [sidecar, ambient]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -47,8 +48,8 @@ jobs:
           curl -fsSLO --retry 3 "$url"
           curl -fsSL --retry 3 "$url.sha256" | sha256sum --check
           sudo tar xzf "$file" -C /usr/local/bin istioctl
-      - run: lab/up.sh
-      - run: cargo test --locked e2e -- --ignored
+      - run: lab/up.sh ${{ matrix.mode == 'ambient' && '--ambient' || '' }}
+      - run: cargo test --locked ${{ matrix.mode == 'ambient' && 'live_ambient' || 'e2e' }} -- --ignored
       - name: State of the cluster
         if: failure()
         run: |

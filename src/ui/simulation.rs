@@ -2,9 +2,9 @@
 
 use super::detail::home_namespace;
 use super::routes::{envoy_answer, health_span, known_health, missing};
-use super::text::{Lines, bold, cell, fg, heading, hint, short_resource, width};
+use super::text::{Lines, bold, cell, fg, heading, hint, source_label, width};
 use super::theme;
-use crate::app::{App, Gate, Place, Reach, Remote, Simulation};
+use crate::app::{AmbientWay, App, Gate, Place, PodProxy, Reach, Remote, Simulation};
 use crate::mesh::authz::Decision;
 use crate::mesh::diagnose;
 use crate::mesh::envoy::{self, PathAction, PathDest, RouteRow};
@@ -26,6 +26,8 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
             .iter()
             .map(|(k, v)| hint(format!("  {k}: {v}"))),
     );
+    let workload = app.selected_workload.as_ref();
+    let ambient = !s.through_gateway && workload.is_some_and(|w| app.is_ambient(w));
     let gateway = s.route.as_ref().and_then(|r| r.gateway.as_ref());
     let east_west = s.route.as_ref().and_then(|r| r.east_west.as_ref());
     let mutual = s.route.as_ref().is_some_and(|r| r.is_mutual());
@@ -55,6 +57,17 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
 
     let Some(route) = &s.route else {
         text.push(match (&app.envoy_err, s.through_gateway) {
+            // It has no Envoy: that is no news.
+            _ if ambient => match app.ztunnel.error().or(app.waypoint.error()) {
+                Some(e) => Line::from(fg(format!("✗ {e}"), theme::RED)),
+                None => match app.unnamed_waypoint() {
+                    Some(address) => Line::from(fg(
+                        format!("✗ its waypoint is {address}, an address of no service that ztunnel knows"),
+                        theme::RED,
+                    )),
+                    None => hint("reading its ztunnel, and the waypoint…"),
+                },
+            },
             (Some(e), false) => Line::from(fg(
                 format!("✗ unable to read the Envoy configuration: {e}"),
                 theme::RED,
@@ -132,6 +145,9 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
     {
         push_gateway(&mut text, app, s, id);
     }
+    if let Some(way) = &route.ambient {
+        push_path(&mut text, app, s, way);
+    }
     push_route(&mut text, r, home);
     if east_west.is_some() && r.vhost.is_some() {
         text.push(hint(
@@ -147,12 +163,17 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
     }
     if let Outcome::Connection { tls, dests } = &r.outcome {
         push_destinations(&mut text, app, s, dests, home);
-        let why = if *tls {
+        let ambient = route.ambient.as_ref();
+        let why = if ambient.is_some_and(|way| way.waypoint.is_none()) {
+            "without a waypoint, ztunnel only looks at the connection"
+        } else if *tls {
             "the application starts TLS itself"
         } else {
             "the port is not HTTP"
         };
-        if east_west.is_none() {
+        if ambient.is_some() {
+            text.push(hint(format!("  {why}: HTTP routes do not apply")));
+        } else if east_west.is_none() {
             text.push(hint(format!(
                 "  {why}: HTTP routes do not apply, and policies are not checked"
             )));
@@ -179,15 +200,18 @@ fn target_name(d: &PathDest, home: &str) -> String {
 fn headline(app: &App, s: &Simulation, r: &Resolution, has_gateway: bool) -> (String, Color) {
     let proxy = if s.through_gateway {
         "gateway"
+    } else if s.route.as_ref().is_some_and(|r| r.ambient.is_some()) {
+        "waypoint"
     } else {
         "sidecar"
     };
     let host = &s.request.host;
+    let ambient = s.route.as_ref().and_then(|r| r.ambient.as_ref());
     let row = match &r.outcome {
         Outcome::Route(row) => row,
         // From another network, to a service whose routes are not known here.
         Outcome::Connection { dests, .. }
-            if s.route.as_ref().is_some_and(|r| r.east_west.is_some()) =>
+            if ambient.is_some() || s.route.as_ref().is_some_and(|r| r.east_west.is_some()) =>
         {
             return match &dests[..] {
                 [d] => through(s, r, fate(app, s, d, home_namespace(app))),
@@ -196,6 +220,20 @@ fn headline(app: &App, s: &Simulation, r: &Resolution, has_gateway: bool) -> (St
         }
         Outcome::Connection { dests, .. } => return connection(app, dests, home_namespace(app)),
         Outcome::Opaque => return unlisted(app, s, r),
+        Outcome::UnknownHost if ambient.is_some() => {
+            let text = format!(
+                "ztunnel does not know {host}: it goes straight to its address, without mTLS."
+            );
+            return (text, theme::YELLOW);
+        }
+        Outcome::UnknownPort if ambient.is_some() => {
+            let text = format!(
+                "The connection is closed: {host} is served on port {}, not on {}.",
+                numbers(&r.other_ports),
+                s.request.port
+            );
+            return (text, theme::RED);
+        }
         Outcome::UnknownHost if s.through_gateway && !has_gateway => {
             return (
                 "No gateway routes to this workload.".to_string(),
@@ -343,6 +381,12 @@ fn unlisted_notes(app: &App, s: &Simulation, r: &Resolution) -> Lines {
             Outcome::UnknownHost | Outcome::UnknownPort | Outcome::Opaque
         ),
     };
+    if s.route.as_ref().is_some_and(|r| r.ambient.is_some()) {
+        let lost = matches!(r.outcome, Outcome::UnknownHost);
+        let text = "check that a Service or ServiceEntry has this host; a Sidecar resource does \
+                    nothing in ambient mode";
+        return if lost { vec![hint(text)] } else { Vec::new() };
+    }
     if s.through_gateway || known {
         return Vec::new();
     }
@@ -588,7 +632,14 @@ fn runs_elsewhere(app: &App, s: &Simulation) -> bool {
 /// What becomes of the request at one destination.
 fn fate(app: &App, s: &Simulation, d: &PathDest, home: &str) -> (String, Color) {
     let name = target_name(d, home);
+    let way = s.route.as_ref().and_then(|r| r.ambient.as_ref());
     if let Some((0, _)) = d.endpoints {
+        if way.is_some_and(|way| way.waypoint.is_none()) {
+            return (
+                format!("The connection fails: {name} has no healthy endpoints."),
+                theme::RED,
+            );
+        }
         return (
             format!("503 UH: {name} has no healthy endpoints."),
             theme::RED,
@@ -615,19 +666,19 @@ fn fate(app: &App, s: &Simulation, d: &PathDest, home: &str) -> (String, Color) 
             theme::TEXT,
         );
     }
-    let bad = |g: &Gate| {
-        matches!(
-            g,
-            Gate::NoMtls | Gate::NoSidecar | Gate::Policies(Decision::Denied(_))
-        )
+    // ztunnel closes the connection: there is no answer of HTTP in it.
+    let closed = |g: &Gate| match g {
+        Gate::Ztunnel { decision, .. } => matches!(decision, Decision::Denied(_)),
+        Gate::Waypoint {
+            policies, pod, by, ..
+        } => {
+            *by == PodProxy::Ztunnel
+                && !matches!(policies, Decision::Denied(_))
+                && matches!(pod, Decision::Denied(_))
+        }
+        _ => false,
     };
-    let open = |g: &Gate| {
-        matches!(
-            g,
-            Gate::Policies(Decision::Allowed(_) | Decision::NotEnforced)
-        )
-    };
-    let (text, color) = if gates.iter().all(|(g, _)| open(g)) {
+    let (text, color) = if gates.iter().all(|(g, _)| g.is_open()) {
         (format!("The request reaches {name}."), theme::GREEN)
     } else if gates.iter().all(|(g, _)| *g == Gate::NoMtls) {
         (
@@ -639,7 +690,12 @@ fn fate(app: &App, s: &Simulation, d: &PathDest, home: &str) -> (String, Color) 
             format!("{name} is not reachable from other networks: its pods have no sidecar."),
             theme::RED,
         )
-    } else if gates.iter().all(|(g, _)| bad(g)) {
+    } else if gates.iter().all(|(g, _)| closed(g)) {
+        (
+            format!("The connection is refused by the ztunnel of {name}."),
+            theme::RED,
+        )
+    } else if gates.iter().all(|(g, _)| g.is_shut()) {
         (format!("403: {name} denies the request."), theme::RED)
     } else {
         (
@@ -669,6 +725,126 @@ fn step(mark: &str, color: Color, label: &str, text: Vec<Span<'static>>) -> Line
     ];
     spans.extend(text);
     Line::from(spans)
+}
+
+/// Every hop of a request that leaves by ztunnel, and where it stops.
+fn push_path(text: &mut Lines, app: &App, s: &Simulation, way: &AmbientWay) {
+    let Some(r) = s.route.as_ref().map(|r| &r.resolution) else {
+        return;
+    };
+    let Some((ns, service)) = &way.service else {
+        return;
+    };
+    let dests = match &r.outcome {
+        Outcome::Route(row) => envoy::destinations(&row.route),
+        Outcome::Connection { dests, .. } => &dests[..],
+        _ => &[],
+    };
+    text.extend([Line::default(), heading("Path")]);
+    let live = dests.iter().filter(|d| d.weight > 0);
+    let reached: Vec<Reach> = live.map(|d| app.reach(s, &d.cluster)).collect();
+    let gates: Vec<&Gate> = reached
+        .iter()
+        .filter_map(|r| match r {
+            Reach::Pods(gates) => Some(gates.iter().map(|(gate, _)| gate)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let known = !gates.is_empty() && reached.iter().all(|r| matches!(r, Reach::Pods(_)));
+    // The worst news and the best, for a step that several pods share.
+    let verdict = |all: Vec<Option<&Decision>>| {
+        let denied = |d: &Option<&Decision>| matches!(d, Some(Decision::Denied(_)));
+        let doubt = |d: &Option<&Decision>| matches!(d, Some(Decision::Depends(_)));
+        if !known || all.is_empty() {
+            ("·", theme::GRAY, "")
+        } else if all.iter().all(denied) {
+            ("✗", theme::RED, ": refuses it, and it stops here")
+        } else if all.iter().any(denied) {
+            ("▲", theme::YELLOW, ": refuses it for some of the pods")
+        } else if all.iter().any(doubt) {
+            ("?", theme::YELLOW, ": it depends")
+        } else {
+            ("✓", theme::GREEN, ": lets it through")
+        }
+    };
+    let next = match &way.waypoint {
+        Some(((ns, name), _)) => format!("to waypoint {ns}/{name}, by HBONE"),
+        None => "straight to a pod: no waypoint".to_string(),
+    };
+    let mut open = !matches!(r.outcome, Outcome::UnknownPort);
+    let what = format!("of this node: takes it {next}");
+    let (mark, color) = if open {
+        ("✓", theme::GREEN)
+    } else {
+        ("✗", theme::RED)
+    };
+    let what = if open {
+        what
+    } else {
+        format!("Service {ns}/{service} does not have this port")
+    };
+    text.push(step(mark, color, "ztunnel", vec![Span::raw(what)]));
+    if !open {
+        return;
+    }
+    if let Some((id, (_, pod))) = &way.waypoint {
+        let own = gates.iter().map(|g| match g {
+            Gate::Waypoint { policies, .. } => Some(policies),
+            _ => None,
+        });
+        let answered = matches!(&r.outcome, Outcome::Route(row) if dests.is_empty()
+            && !matches!(row.route.action, PathAction::Forward(_)));
+        let (mark, color, said) = if matches!(r.outcome, Outcome::NoRoute) || answered {
+            ("✗", theme::YELLOW, ": answers by itself")
+        } else {
+            verdict(own.collect())
+        };
+        open = mark != "✗";
+        let what = format!("{}/{}{said}", id.0, id.1);
+        let pod = fg(format!("  pod {pod}"), theme::GRAY);
+        text.push(step(mark, color, "waypoint", vec![Span::raw(what), pod]));
+    }
+    if dests.is_empty() {
+        return;
+    }
+    let at_pod = gates.iter().map(|g| match g {
+        Gate::Ztunnel { decision, .. } | Gate::Policies(decision) => Some(decision),
+        Gate::Waypoint { pod, .. } => Some(pod),
+        _ => None,
+    });
+    let who = gates.iter().map(|g| match g {
+        Gate::Ztunnel { .. } => PodProxy::Ztunnel,
+        Gate::Waypoint { by, .. } => *by,
+        Gate::Policies(Decision::NotEnforced) => PodProxy::None,
+        _ => PodProxy::Sidecar,
+    });
+    let who: Vec<PodProxy> = who.collect();
+    let label = match who.first() {
+        Some(PodProxy::Sidecar) if !who.contains(&PodProxy::Ztunnel) => "sidecar",
+        Some(PodProxy::None) if who.iter().all(|w| *w == PodProxy::None) => "",
+        _ => "ztunnel",
+    };
+    if !label.is_empty() {
+        let (mark, color, said) = if open {
+            verdict(at_pod.collect())
+        } else {
+            ("·", theme::GRAY, ": not reached")
+        };
+        open = open && mark != "✗";
+        let what = format!("of the destination{said}");
+        text.push(step(mark, color, label, vec![Span::raw(what)]));
+    }
+    let healthy = dests
+        .iter()
+        .any(|d| d.endpoints.is_none_or(|(ok, _)| ok > 0));
+    let (mark, color, what) = match (open, known, healthy) {
+        (true, _, false) => ("✗", theme::RED, "none is healthy"),
+        (true, true, _) => ("✓", theme::GREEN, "gets the request"),
+        (true, false, _) => ("·", theme::GRAY, "not known yet"),
+        (false, ..) => ("·", theme::GRAY, "not reached"),
+    };
+    text.push(step(mark, color, "pod", vec![Span::raw(what)]));
 }
 
 fn push_route(text: &mut Lines, r: &Resolution, home: &str) {
@@ -728,8 +904,8 @@ fn push_route(text: &mut Lines, r: &Resolution, home: &str) {
         text.push(hint(format!("  {} more after it, not reached", r.skipped)));
     }
     if let Outcome::Route(row) = &r.outcome {
-        if let Some(vs) = &row.route.virtual_service {
-            let source = fg(format!("VS/{}", short_resource(vs, home)), theme::PURPLE);
+        if let Some(source) = &row.route.source {
+            let source = fg(source_label(source, home), theme::PURPLE);
             text.push(Line::from(vec![fg("  defined by ", theme::GRAY), source]));
         }
         if let Some(what) = &r.unknown_rewrite {
@@ -769,6 +945,7 @@ fn push_destinations(text: &mut Lines, app: &App, s: &Simulation, dests: &[PathD
     if dests.is_empty() {
         return;
     }
+    let ambient = s.route.as_ref().is_some_and(|r| r.ambient.is_some());
     text.extend([Line::default(), heading("Destination")]);
     let name_width = dests
         .iter()
@@ -780,13 +957,13 @@ fn push_destinations(text: &mut Lines, app: &App, s: &Simulation, dests: &[PathD
             Span::raw(cell(&target_name(d, home), name_width)),
             Span::raw(format!("  {:>3}%  ", d.weight)),
             // Someone does call it here: whatever is missing is an error.
-            if s.through_gateway {
+            if s.through_gateway || ambient {
                 known_health(d)
             } else {
                 health_span(app, d, "")
             },
         ]));
-        if !s.through_gateway {
+        if !s.through_gateway && !ambient {
             push_places(text, app, d);
             if d.weight > 0 && d.endpoints == Some((0, 0)) {
                 text.push(hint(
@@ -799,7 +976,7 @@ fn push_destinations(text: &mut Lines, app: &App, s: &Simulation, dests: &[PathD
             Some(Outcome::Connection { .. })
         );
         if d.weight > 0 && d.cluster != envoy::PASSTHROUGH && d.cluster != envoy::BLACK_HOLE {
-            if !opaque || s.route.as_ref().is_some_and(|r| r.east_west.is_some()) {
+            if !opaque || ambient || s.route.as_ref().is_some_and(|r| r.east_west.is_some()) {
                 push_reach(text, &app.reach(s, &d.cluster));
             }
             if !s.through_gateway && app.is_gateway(&d.cluster) == Some(true) {
@@ -886,12 +1063,6 @@ fn push_reach(text: &mut Lines, reach: &Reach) {
             _ if *gate == Gate::Remote => String::new(),
             _ => format!("  ({count} {})", if *count == 1 { "pod" } else { "pods" }),
         };
-        let policy = |(id, rule): &(String, usize)| {
-            vec![
-                fg(format!("AP/{id}"), theme::PURPLE),
-                Span::raw(format!(" rule {rule}")),
-            ]
-        };
         let plain = |t: &str| vec![Span::raw(t.to_string())];
         let (mark, color, what, why) = match gate {
             Gate::NoMtls => (
@@ -914,35 +1085,33 @@ fn push_reach(text: &mut Lines, reach: &Reach) {
                 "refused",
                 plain("the gateway only passes mTLS on, and this pod has no sidecar"),
             ),
-            Gate::Policies(Decision::Allowed(Some(by))) => {
-                ("✓", theme::GREEN, "allowed", policy(by))
+            Gate::Policies(decision) => {
+                push_decision(text, decision, "", &pods);
+                continue;
             }
-            Gate::Policies(Decision::Allowed(None)) => (
-                "✓",
-                theme::GREEN,
-                "allowed",
-                plain("no ALLOW policy applies"),
-            ),
-            Gate::Policies(Decision::Denied(Some(by))) => ("✗", theme::RED, "denied", policy(by)),
-            Gate::Policies(Decision::Denied(None)) => (
-                "✗",
-                theme::RED,
-                "denied",
-                plain("no ALLOW rule matches this request"),
-            ),
-            Gate::Policies(Decision::NotEnforced) => (
-                "○",
-                theme::GRAY,
-                "open",
-                plain("no sidecar: policies are not enforced"),
-            ),
-            Gate::Policies(Decision::Depends(doubts)) => {
-                for doubt in doubts {
-                    text.push(Line::from(vec![
-                        bold("  ? ", theme::YELLOW),
-                        fg(cell("depends", 10), theme::YELLOW),
-                        Span::raw(format!("{doubt}{pods}")),
-                    ]));
+            Gate::Ztunnel { decision, skipped } => {
+                push_decision(text, decision, "by ztunnel, which reads only L4", &pods);
+                if let Some((ns, name)) = skipped {
+                    text.push(hint(format!(
+                        "    waypoint {ns}/{name} is not on the way of this caller: its policies do not apply"
+                    )));
+                }
+                continue;
+            }
+            Gate::Waypoint {
+                id: (ns, name),
+                policies,
+                pod,
+                by,
+            } => {
+                push_decision(text, policies, &format!("by waypoint {ns}/{name}"), &pods);
+                if !matches!(policies, Decision::Denied(_)) {
+                    let by = match by {
+                        PodProxy::Ztunnel => "by ztunnel, about the waypoint",
+                        PodProxy::Sidecar => "by its sidecar, about the waypoint",
+                        PodProxy::None => "",
+                    };
+                    push_decision(text, pod, by, &pods);
                 }
                 continue;
             }
@@ -952,4 +1121,54 @@ fn push_reach(text: &mut Lines, reach: &Reach) {
         spans.push(fg(pods, theme::GRAY));
         text.push(Line::from(spans));
     }
+}
+
+/// What the policies say, and who applies them when it is not a sidecar.
+fn push_decision(text: &mut Lines, decision: &Decision, by_whom: &str, pods: &str) {
+    let policy = |(id, rule): &(String, usize)| {
+        vec![
+            fg(format!("AP/{id}"), theme::PURPLE),
+            Span::raw(format!(" rule {rule}")),
+        ]
+    };
+    let plain = |t: &str| vec![Span::raw(t.to_string())];
+    let (mark, color, what, why) = match decision {
+        Decision::Allowed(Some(by)) => ("✓", theme::GREEN, "allowed", policy(by)),
+        Decision::Allowed(None) => (
+            "✓",
+            theme::GREEN,
+            "allowed",
+            plain("no ALLOW policy applies"),
+        ),
+        Decision::Denied(Some(by)) => ("✗", theme::RED, "denied", policy(by)),
+        Decision::Denied(None) => (
+            "✗",
+            theme::RED,
+            "denied",
+            plain("no ALLOW rule matches this request"),
+        ),
+        Decision::NotEnforced => (
+            "○",
+            theme::GRAY,
+            "open",
+            plain("no sidecar: policies are not enforced"),
+        ),
+        Decision::Depends(doubts) => {
+            for doubt in doubts {
+                text.push(Line::from(vec![
+                    bold("  ? ", theme::YELLOW),
+                    fg(cell("depends", 10), theme::YELLOW),
+                    Span::raw(format!("{doubt}{pods}")),
+                ]));
+            }
+            return;
+        }
+    };
+    let mut spans = vec![bold(format!("  {mark} "), color), fg(cell(what, 10), color)];
+    spans.extend(why);
+    if !by_whom.is_empty() {
+        spans.push(fg(format!("  {by_whom}"), theme::GRAY));
+    }
+    spans.push(fg(pods.to_string(), theme::GRAY));
+    text.push(Line::from(spans));
 }

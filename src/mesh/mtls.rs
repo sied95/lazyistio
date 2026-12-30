@@ -30,6 +30,13 @@ impl Cert {
             .map(String::as_str)
             .find(|n| n.starts_with("spiffe://"))
     }
+
+    pub fn trust_domain(&self) -> Option<&str> {
+        self.spiffe_id()?
+            .strip_prefix("spiffe://")?
+            .split('/')
+            .next()
+    }
 }
 
 /// A TLS secret Envoy uses. Private keys never leave the proxy: Envoy redacts
@@ -93,7 +100,7 @@ fn inline(data: &Value) -> Option<Vec<u8>> {
 }
 
 /// Every readable certificate of a PEM file.
-fn parse_chain(pem: &[u8]) -> Vec<Cert> {
+pub(super) fn parse_chain(pem: &[u8]) -> Vec<Cert> {
     Pem::iter_from_buffer(pem)
         .filter_map(Result::ok)
         .filter_map(|pem| {
@@ -304,7 +311,9 @@ pub fn parse_outbound(config_dump: &Value) -> Vec<(String, Outbound)> {
         for lb in config["endpoints"].as_array().into_iter().flatten() {
             for e in lb["lb_endpoints"].as_array().into_iter().flatten() {
                 let tls = &e["metadata"]["filter_metadata"]["envoy.transport_socket_match"];
-                count.0 += usize::from(tls["tlsMode"].as_str() == Some("istio"));
+                // By HBONE it is always mTLS.
+                let meshed = tls["tlsMode"] == "istio" || tls["tunnel"] == "http";
+                count.0 += usize::from(meshed);
                 count.1 += 1;
             }
         }
@@ -549,6 +558,22 @@ mod tests {
         assert_eq!(
             found[..2],
             [Outbound::AutoUnknown, Outbound::Required(1, 1)]
+        );
+    }
+
+    #[test]
+    fn pods_in_ambient_mode_are_called_with_mtls() {
+        let name = "outbound|80||a.default.svc.cluster.local";
+        let endpoint = json!({"metadata": {"filter_metadata": {
+            "envoy.transport_socket_match": {"tunnel": "http"}}}});
+        let dump = json!({"configs": [
+            {"dynamic_active_clusters": [{"cluster": {"name": name,
+                "transport_socket_matches": [{"match": {"tunnel": "http"}}, {"match": {"tlsMode": "istio"}}]}}]},
+            {"dynamic_endpoint_configs": [{"endpoint_config": {"cluster_name": name,
+                "endpoints": [{"lb_endpoints": [endpoint]}]}}]}]});
+        assert_eq!(
+            parse_outbound(&dump),
+            [(name.to_string(), Outbound::Auto(1, 1))]
         );
     }
 }

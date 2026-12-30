@@ -3,9 +3,10 @@
 use super::logs::log_color;
 use super::text::{bold, cell, fg, heading, hint, width};
 use super::theme;
+use super::ztunnel::connection_body;
 use crate::app::OpenRequest;
 use crate::mesh::diagnose::{Certainty, Diagnosis, Mark};
-use crate::mesh::envoy;
+use crate::mesh::{envoy, ztunnel};
 use ratatui::text::{Line, Span};
 
 pub(super) fn request_body(request: &OpenRequest, home: &str) -> Vec<Line<'static>> {
@@ -87,7 +88,8 @@ pub(super) fn push_diagnosis(text: &mut Vec<Line<'static>>, d: &Diagnosis) {
 }
 
 pub(super) fn line_body(request: &OpenRequest) -> Vec<Line<'static>> {
-    let mut text = vec![Line::from(request.line.replace('\t', " "))];
+    let mut text = ztunnel::parse_log(&request.line).map_or_else(Vec::new, |c| connection_body(&c));
+    text.push(Line::from(request.line.replace('\t', " ")));
     if let Some(e) = &request.entry {
         let fields = [
             ("requested host", &e.authority),

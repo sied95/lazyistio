@@ -1,5 +1,6 @@
 //! Access tab: who can call the open workload.
 
+use super::ambient::ambient_view;
 use super::detail::home_namespace;
 use super::routes::share_columns;
 use super::text::{
@@ -8,6 +9,7 @@ use super::text::{
 };
 use super::theme;
 use crate::app::App;
+use crate::k8s::DataPlane;
 use crate::mesh::access::{Blocked, Caller, Effect, Report, Row};
 use crate::mesh::mtls::{Accepts, Mode};
 use ratatui::style::Color;
@@ -19,9 +21,27 @@ pub(super) fn access_view(app: &App, max: usize) -> TableView {
     let Some(w) = &app.selected_workload else {
         return (Vec::new(), Vec::new(), None, Vec::new());
     };
+    if app.has_ways(w) {
+        return ambient_view(app, w, max);
+    }
     if !app.as_peer(w).in_mesh {
-        let text =
-            "  no sidecar: policies are not enforced, and anyone who reaches this pod can call it";
+        let text = match app.data_plane(w) {
+            DataPlane::NotEnrolled => {
+                "  not enrolled in ambient, though its labels ask for it: policies are not \
+                 enforced, and anyone who reaches this pod can call it"
+            }
+            DataPlane::Starting => {
+                "  it has no network yet: istio-cni enrolls it in ambient when it gets one"
+            }
+            DataPlane::HostNetwork => {
+                "  on the network of its node, which ambient does not cover: policies are not \
+                 enforced"
+            }
+            _ => {
+                "  no sidecar: policies are not enforced, and anyone who reaches this pod can \
+                 call it"
+            }
+        };
         return only(Line::from(vec![
             bold("○ NOT ENFORCED", theme::YELLOW),
             Span::raw(text),
@@ -64,77 +84,107 @@ pub(super) fn access_view(app: &App, max: usize) -> TableView {
     }
 
     let at = app.access_cursor.min(report.rows.len() - 1);
-    let gap = if max < 60 { " " } else { "  " };
-    let home = home_namespace(app);
-    let any = |r: &Row| r.what.clone().unwrap_or_else(|| "any request".to_string());
-    let policy = |r: &Row| {
-        r.rule.as_ref().map_or(String::new(), |(id, _)| {
-            format!(
-                "AP/{}",
-                id.strip_prefix(home)
-                    .and_then(|n| n.strip_prefix('/'))
-                    .unwrap_or(id)
-            )
-        })
-    };
-    let widest = |f: &dyn Fn(&Row) -> String, title: &str| {
-        report
-            .rows
-            .iter()
-            .map(|r| width(&f(r)))
-            .max()
-            .unwrap_or(0)
-            .max(width(title))
-    };
-    // Short of room, the box has the rest.
-    let policies = if max < 60 {
-        0
-    } else {
-        widest(&policy, "POLICY")
-    };
-    let free = max.saturating_sub(2 + gap.len() + if policies > 0 { gap.len() } else { 0 });
-    let what = widest(&any, "REQUEST");
-    // The caller is what matters most: the others give way first.
-    let from =
-        widest(&|r| r.from.clone(), "FROM").min(free - what.min(free / 4) - policies.min(free / 4));
-    let [what, policies] = share_columns([what, policies], free - from);
-    let last = if policies > 0 {
-        format!("{gap}POLICY")
-    } else {
-        String::new()
-    };
-    head.push(heading(format!(
-        "  {}{gap}{}{last}",
-        cell("FROM", from),
-        cell("REQUEST", what)
-    )));
+    let columns = Columns::new(
+        &report.rows.iter().collect::<Vec<_>>(),
+        home_namespace(app),
+        max,
+    );
+    head.push(columns.heading());
     let body = report
         .rows
         .iter()
-        .map(|r| {
-            let (mark, color) = mark(r);
-            let text = if r.blocked.is_some() {
-                theme::GRAY
-            } else {
-                theme::TEXT
-            };
-            Line::from(vec![
-                bold(format!("{mark} "), color),
-                fg(cell(&r.from, from), text),
-                fg(format!("{gap}{}", cell(&any(r), what)), theme::GRAY),
-                fg(
-                    if policies > 0 {
-                        format!("{gap}{}", truncate(&policy(r), policies))
-                    } else {
-                        String::new()
-                    },
-                    theme::PURPLE,
-                ),
-            ])
-        })
+        .map(|r| columns.line(r, mark(r)))
         .collect();
     let full = access_lines(app, &report, at);
-    // Short of room, what the table does not say: the verdict and the policy.
+    (head, body, Some(at..at + 1), boxes(full, max))
+}
+
+/// The table of who can call: callers, requests and policies.
+pub(super) struct Columns<'a> {
+    home: &'a str,
+    gap: &'static str,
+    from: usize,
+    what: usize,
+    policies: usize,
+}
+
+impl<'a> Columns<'a> {
+    pub(super) fn new(rows: &[&Row], home: &'a str, max: usize) -> Self {
+        let gap = if max < 60 { " " } else { "  " };
+        let widest = |f: &dyn Fn(&Row) -> String, title: &str| {
+            let all = rows.iter().map(|r| width(&f(r)));
+            all.max().unwrap_or(0).max(width(title))
+        };
+        // Short of room, the box has the rest.
+        let policies = if max < 60 {
+            0
+        } else {
+            widest(&|r| policy(r, home), "POLICY")
+        };
+        let free = max.saturating_sub(2 + gap.len() + if policies > 0 { gap.len() } else { 0 });
+        let what = widest(&any, "REQUEST");
+        // The caller is what matters most: the others give way first.
+        let from = widest(&|r| r.from.clone(), "FROM")
+            .min(free - what.min(free / 4) - policies.min(free / 4));
+        let [what, policies] = share_columns([what, policies], free - from);
+        Self {
+            home,
+            gap,
+            from,
+            what,
+            policies,
+        }
+    }
+
+    pub(super) fn heading(&self) -> Line<'static> {
+        let gap = self.gap;
+        let last = if self.policies > 0 {
+            format!("{gap}POLICY")
+        } else {
+            String::new()
+        };
+        heading(format!(
+            "  {}{gap}{}{last}",
+            cell("FROM", self.from),
+            cell("REQUEST", self.what)
+        ))
+    }
+
+    pub(super) fn line(&self, r: &Row, (mark, color): (&'static str, Color)) -> Line<'static> {
+        let gap = self.gap;
+        let text = if r.blocked.is_some() || mark == NO_EFFECT {
+            theme::GRAY
+        } else {
+            theme::TEXT
+        };
+        let last = if self.policies > 0 {
+            format!("{gap}{}", truncate(&policy(r, self.home), self.policies))
+        } else {
+            String::new()
+        };
+        Line::from(vec![
+            bold(format!("{mark} "), color),
+            fg(cell(&r.from, self.from), text),
+            fg(format!("{gap}{}", cell(&any(r), self.what)), theme::GRAY),
+            fg(last, theme::PURPLE),
+        ])
+    }
+}
+
+fn any(r: &Row) -> String {
+    r.what.clone().unwrap_or_else(|| "any request".to_string())
+}
+
+fn policy(r: &Row, home: &str) -> String {
+    r.rule.as_ref().map_or(String::new(), |(id, _)| {
+        let near = id.strip_prefix(home).and_then(|n| n.strip_prefix('/'));
+        format!("AP/{}", near.unwrap_or(id))
+    })
+}
+
+/// The box of a row, and a short one for when there is no room.
+pub(super) fn boxes(full: Lines, max: usize) -> Vec<Lines> {
+    // What the table does not say: the verdict and the policy.
     let is_policy = |l: &&Line| {
         l.spans
             .first()
@@ -147,11 +197,10 @@ pub(super) fn access_view(app: &App, max: usize) -> TableView {
         .chain(full.iter().filter(is_policy))
         .cloned()
         .collect();
-    let foot = vec![dashed_box(full, max), dashed_box(short, max)];
-    (head, body, Some(at..at + 1), foot)
+    vec![dashed_box(full, max), dashed_box(short, max)]
 }
 
-fn warning(text: String) -> Line<'static> {
+pub(super) fn warning(text: String) -> Line<'static> {
     Line::from(fg(format!("▲ {text}"), theme::YELLOW))
 }
 
@@ -186,10 +235,13 @@ fn accepted(accepts: &Accepts, say: &mut dyn FnMut(Line<'static>)) {
     }
 }
 
-fn mark(r: &Row) -> (&'static str, Color) {
+/// Of a rule that decides nothing.
+pub(super) const NO_EFFECT: &str = "○";
+
+pub(super) fn mark(r: &Row) -> (&'static str, Color) {
     match (r.effect, &r.blocked) {
         // A DENY that matches nobody keeps nobody out.
-        (Effect::Deny, Some(_)) => ("○", theme::GRAY),
+        (Effect::Deny, Some(_)) => (NO_EFFECT, theme::GRAY),
         (_, Some(_)) | (Effect::Deny, None) => ("✗", theme::RED),
         (Effect::Ask, None) => ("?", theme::YELLOW),
         (Effect::Allow, None) => ("✓", theme::GREEN),

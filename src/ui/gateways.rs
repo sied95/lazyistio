@@ -2,7 +2,7 @@
 
 use super::routes::{envoy_answer, share_columns};
 use super::text::{
-    Lines, TableView, bold, cell, dashed_box, error_line, fg, heading, hint, short_resource,
+    Lines, TableView, bold, cell, dashed_box, error_line, fg, heading, hint, source_label,
     truncate, width, wrap_line,
 };
 use super::theme;
@@ -320,11 +320,8 @@ pub(super) fn gateway_route_lines(g: &Gateway, r: &RouteRow) -> Lines {
             Span::raw(format!("{}  {}%", d.cluster, d.weight)),
         ));
     }
-    if let Some(vs) = &r.route.virtual_service {
-        text.push(fact(
-            "source",
-            fg(format!("VS/{}", short_resource(vs, "")), theme::PURPLE),
-        ));
+    if let Some(source) = &r.route.source {
+        text.push(fact("source", fg(source_label(source, ""), theme::PURPLE)));
     }
     text
 }

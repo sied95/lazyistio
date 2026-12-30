@@ -2,6 +2,7 @@
 //! screen here, so everything can be tested with plain values.
 
 pub mod access;
+pub mod ambient;
 pub mod analyze;
 pub mod authz;
 pub mod describe;
@@ -12,7 +13,9 @@ pub mod gateway;
 pub mod inbound;
 pub mod istio;
 pub mod istiod;
+pub mod migration;
 pub mod mtls;
+pub mod nodes;
 pub mod observability;
 pub mod pushed;
 pub mod registry;
@@ -20,3 +23,4 @@ pub mod sidecar;
 pub mod simulate;
 pub mod time;
 pub mod xds;
+pub mod ztunnel;

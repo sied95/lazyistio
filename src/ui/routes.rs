@@ -2,7 +2,8 @@
 
 use super::detail::home_namespace;
 use super::text::{
-    Lines, TableView, bold, cell, dashed_box, fg, heading, hint, short_resource, truncate, width,
+    Lines, TableView, bold, cell, dashed_box, fg, heading, hint, short_resource, source_label,
+    truncate, width,
 };
 use super::theme;
 use crate::app::{App, Place};
@@ -93,14 +94,14 @@ pub(super) fn inbound_notes(app: &App) -> Lines {
     if found.east_west.is_empty() && found.entries.iter().all(|e| e.gateways.is_empty()) {
         let places = app.profile.route_namespaces(home).join(" or ");
         notes.push(hint(format!(
-            "no VirtualService in {places} routes a gateway to this pod"
+            "no VirtualService or HTTPRoute in {places} routes a gateway to this pod"
         )));
         notes.push(hint(
             "to search other namespaces, set gateway namespaces in :config",
         ));
     }
     for entry in found.entries.iter().filter(|e| e.hosts.is_empty()) {
-        let name = short_resource(&entry.virtual_service, home);
+        let name = short_resource(&entry.source.id, home);
         notes.push(hint(format!(
             "VS/{name} is a delegate: it applies through its parent VirtualService"
         )));
@@ -239,8 +240,8 @@ pub(super) fn routes_view(app: &App, max: usize) -> TableView {
     let mut sources: Vec<String> = rows
         .iter()
         .filter(same_config)
-        .filter_map(|r| r.route.virtual_service.as_ref())
-        .map(|vs| format!("VS/{}", short_resource(vs, home)))
+        .filter_map(|r| r.route.source.as_ref())
+        .map(|s| source_label(s, home))
         .collect();
     sources.sort();
     sources.dedup();
@@ -264,6 +265,11 @@ pub(super) fn routes_view(app: &App, max: usize) -> TableView {
             ]);
         }
         Origin::Mesh => origin.push(Span::raw("caller sidecar")),
+        Origin::Waypoint { id: (ns, name), .. } => origin.extend([
+            fg("waypoint ", theme::GRAY),
+            Span::raw(format!("{ns}/{name}")),
+        ]),
+        Origin::Ztunnel => origin.push(Span::raw("ztunnel of the caller")),
         Origin::Own => {
             if let Some(listener) = selected.listeners.first() {
                 origin.extend([
@@ -342,6 +348,10 @@ pub(super) fn routes_view(app: &App, max: usize) -> TableView {
                     body.push(hint(format!("other networks, via {ns}/{name}")));
                 }
                 Origin::Mesh => body.push(hint("in-mesh")),
+                Origin::Waypoint { id: (ns, name), .. } => {
+                    body.push(hint(format!("in-mesh (ambient), via waypoint {ns}/{name}")));
+                }
+                Origin::Ztunnel => body.push(hint("in-mesh (ambient), without a waypoint")),
             }
         }
         let start = body.len();
@@ -552,7 +562,12 @@ pub(super) fn path_lines(
             .is_some_and(|s| s.is_for_mesh()),
         _ => false,
     };
+    let waypoint = app
+        .selected_workload
+        .as_ref()
+        .is_some_and(|w| w.is_waypoint() && item.from == Origin::Own);
     let (who, start) = match item.from {
+        Origin::Own if waypoint => ("a pod in ambient mode", "ambient client"),
         Origin::Own => ("this pod", name),
         Origin::Gateway { .. } if mutual => {
             ("a pod in another cluster", "client in another cluster")
@@ -560,6 +575,7 @@ pub(super) fn path_lines(
         Origin::Gateway { .. } => ("a client", "external client"),
         Origin::EastWest { .. } => ("a pod in another network", "client in another network"),
         Origin::Mesh => ("another pod", "in-mesh client"),
+        Origin::Waypoint { .. } | Origin::Ztunnel => ("a pod in ambient mode", "ambient client"),
     };
     let mut text = vec![Line::from(vec![
         bold(format!("When {who} calls {host}"), theme::YELLOW),
@@ -571,6 +587,14 @@ pub(super) fn path_lines(
 
     let mut origin = vec![Span::raw(start.to_string())];
     match item.from {
+        Origin::Own if waypoint => {
+            let to = if complete {
+                ""
+            } else {
+                " ─▶ this waypoint"
+            };
+            origin.push(fg(format!(" ─▶ its ztunnel{to}"), theme::GRAY));
+        }
         Origin::Own if complete => origin.push(fg("  (app)", theme::GRAY)),
         _ if complete && mutual => {
             origin.push(fg(
@@ -591,6 +615,11 @@ pub(super) fn path_lines(
         Origin::EastWest { .. } => {
             origin.push(fg(" ─▶ its own sidecar ─▶ east-west gateway", theme::GRAY));
         }
+        Origin::Waypoint { id: (ns, name), .. } => origin.extend([
+            fg(" ─▶ its ztunnel ─▶ waypoint ", theme::GRAY),
+            Span::raw(format!("{ns}/{name}")),
+        ]),
+        Origin::Ztunnel => origin.push(fg(" ─▶ its ztunnel", theme::GRAY)),
         Origin::Own | Origin::Mesh => origin.push(fg(" ─▶ its own sidecar", theme::GRAY)),
     }
     text.push(Line::from(origin));
@@ -617,6 +646,21 @@ pub(super) fn path_lines(
                 "sidecar of the client".to_string(),
                 "  (in the same pod as the client)".to_string(),
             ),
+            Origin::Waypoint {
+                id: (ns, name),
+                pod,
+            } => (
+                format!("waypoint  {ns}/{name}"),
+                pod.map(|(ns, pod)| {
+                    format!("  ·  pod {ns}/{pod}, after the ztunnel of the client")
+                })
+                .unwrap_or_default(),
+            ),
+            Origin::Ztunnel => (
+                "ztunnel of the client".to_string(),
+                "  (picks a pod of the service: no HTTP routes)".to_string(),
+            ),
+            Origin::Own if waypoint => ("this waypoint".to_string(), String::new()),
             Origin::Own => ("sidecar of this pod".to_string(), String::new()),
         };
         text.push(Line::from(vec![
@@ -661,6 +705,10 @@ pub(super) fn path_lines(
     if complete && item.problem.is_none() && dests.iter().any(leaves) {
         let place = if matches!(item.from, Origin::Gateway { .. }) {
             "gateway"
+        } else if waypoint || matches!(item.from, Origin::Waypoint { .. }) {
+            "waypoint"
+        } else if item.from == Origin::Ztunnel {
+            "node"
         } else {
             "pod"
         };
@@ -780,11 +828,8 @@ pub(super) fn path_lines(
         .collect();
     rules.sort();
     rules.dedup();
-    let source = r.route.virtual_service.as_ref();
-    let mut from: Vec<String> = source
-        .map(|vs| format!("VS/{}", short_resource(vs, home)))
-        .into_iter()
-        .collect();
+    let source = r.route.source.as_ref();
+    let mut from: Vec<String> = source.map(|s| source_label(s, home)).into_iter().collect();
     from.extend(rules);
     if complete && !from.is_empty() {
         text.push(Line::default());
@@ -817,6 +862,8 @@ fn arrival(app: &App, d: &PathDest, here: bool) -> Option<(String, Color)> {
             .collect();
         let sidecar = if w.has_sidecar {
             "its sidecar ─▶ "
+        } else if app.is_ambient(w) {
+            "its ztunnel ─▶ "
         } else {
             "the app, without sidecar: "
         };

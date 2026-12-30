@@ -4,14 +4,17 @@
 use super::events::AppEvent;
 use super::{App, Focus, Prompt, PromptKind};
 use crate::k8s::{self, SimulationEvidence, WorkloadInfo};
-use crate::mesh::authz::{self, Call, Decision, Peer};
-use crate::mesh::envoy::RouteRow;
+use crate::mesh::ambient::{self, Choice, Reads, Unusable};
+use crate::mesh::authz::{self, AuthzPolicy, Call, Decision, Peer};
+use crate::mesh::envoy::{EndpointEntry, PathDest, RouteRow};
 use crate::mesh::gateway::{self, Scenario, Server};
 use crate::mesh::inbound::{self, EastWest, GatewayRoutes, Inbound, Ref};
 use crate::mesh::mtls::{self, Mode, Outbound};
 use crate::mesh::sidecar::{self, Egress};
 use crate::mesh::simulate::{self, Outcome, Proxy, Request, Resolution};
-use crate::mesh::{diagnose, envoy};
+use crate::mesh::{diagnose, envoy, ztunnel};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 pub struct Simulation {
     id: u64,
@@ -37,7 +40,23 @@ pub struct SimulatedRoute {
     pub full_host: Option<String>,
     /// East-west gateway instead, for callers in another network.
     pub east_west: Option<EastWest>,
+    /// How it leaves, when the caller is in ambient mode.
+    pub ambient: Option<AmbientWay>,
 }
+
+/// What the ztunnel of the caller does with the request.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AmbientWay {
+    /// The service that is called. `None` when ztunnel does not know the host.
+    pub service: Option<Ref>,
+    /// The waypoint in front of it, and the pod whose routes were read.
+    pub waypoint: Option<(Ref, Ref)>,
+    /// Of the destinations, as the last one that chooses among them has them.
+    pub endpoints: Vec<EndpointEntry>,
+}
+
+/// The Service a pod was called by, on which port of it, and by whom.
+type Called<'a> = (&'a Ref, Option<u32>, CallerKind);
 
 impl SimulatedRoute {
     fn new(resolution: Resolution) -> Self {
@@ -47,6 +66,7 @@ impl SimulatedRoute {
             server: None,
             full_host: None,
             east_west: None,
+            ambient: None,
         }
     }
 
@@ -129,6 +149,7 @@ fn through_gateway(
             server: Some(server.clone()),
             full_host,
             east_west: None,
+            ambient: None,
         });
     }
     best.unwrap_or_else(|| {
@@ -187,6 +208,61 @@ pub enum Gate {
     /// not visible.
     Remote,
     Policies(Decision),
+    /// A pod in ambient mode, called without a waypoint in between. ztunnel
+    /// closes the connections it refuses. `skipped` is the waypoint this caller
+    /// does not go through, though the Service has it.
+    Ztunnel {
+        decision: Decision,
+        skipped: Option<Ref>,
+    },
+    /// The waypoint `id` decides, and then the pod does about the waypoint.
+    Waypoint {
+        id: Ref,
+        policies: Decision,
+        pod: Decision,
+        by: PodProxy,
+    },
+}
+
+/// What a pod has in front of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodProxy {
+    Ztunnel,
+    Sidecar,
+    None,
+}
+
+impl Gate {
+    /// What each one on the way decides.
+    fn decisions(&self) -> Vec<&Decision> {
+        match self {
+            Gate::Policies(d) | Gate::Ztunnel { decision: d, .. } => vec![d],
+            Gate::Waypoint { policies, pod, .. } => vec![policies, pod],
+            Gate::NoMtls | Gate::NoSidecar | Gate::Remote => Vec::new(),
+        }
+    }
+
+    pub fn is_shut(&self) -> bool {
+        matches!(self, Gate::NoMtls | Gate::NoSidecar)
+            || (self.decisions().iter()).any(|d| matches!(d, Decision::Denied(_)))
+    }
+
+    pub fn is_open(&self) -> bool {
+        let all = self.decisions();
+        let open = |d: &&Decision| matches!(d, Decision::Allowed(_) | Decision::NotEnforced);
+        !all.is_empty() && all.iter().all(open)
+    }
+}
+
+/// Who calls, as far as waypoints are concerned.
+#[derive(Clone, Copy, PartialEq)]
+enum CallerKind {
+    /// Its ztunnel sends the request to the waypoint.
+    Ambient,
+    /// Goes to the waypoint only when told to.
+    Gateway,
+    /// Calls the pods itself.
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +375,8 @@ impl App {
                         })
                 })
             })
+        } else if self.simulating_ambient() {
+            self.through_ztunnel(&s.request, &home)
         } else {
             self.envoy
                 .as_ref()
@@ -309,6 +387,116 @@ impl App {
             s.evidence = None;
         }
         self.spawn_simulation_evidence();
+    }
+
+    /// Whether a request of the open workload is simulated, and ztunnel is what
+    /// takes it.
+    pub(super) fn simulating_ambient(&self) -> bool {
+        let w = self.selected_workload.as_ref();
+        self.simulation.as_ref().is_some_and(|s| !s.through_gateway)
+            && w.is_some_and(|w| self.is_ambient(w))
+    }
+
+    /// The service a request is for, as the ztunnel of the caller knows it.
+    fn called_service(&self, request: &Request) -> Option<&ztunnel::Service> {
+        let home = &self.selected_workload.as_ref()?.namespace;
+        let all = &self.ztunnel.value()?.services;
+        let found = all.iter().filter(|s| {
+            s.hostname == request.host || sidecar::is_same_host(&request.host, &s.hostname, home)
+        });
+        // An exact name comes before a wildcard, and a longer one before others.
+        found.min_by_key(|s| {
+            let wildcard = s.hostname.starts_with('*');
+            Reverse(if wildcard {
+                s.hostname.len()
+            } else {
+                usize::MAX
+            })
+        })
+    }
+
+    /// The address of the waypoint in the way of the simulation, when it cannot
+    /// be told whose it is.
+    pub fn unnamed_waypoint(&self) -> Option<&str> {
+        let s = self
+            .simulation
+            .as_ref()
+            .filter(|_| self.simulating_ambient())?;
+        let service = self.called_service(&s.request)?;
+        let unnamed = service.waypoint_ref().is_none();
+        service.waypoint.as_deref().filter(|_| unnamed)
+    }
+
+    /// The waypoint whose routes the simulation needs.
+    pub(super) fn waypoint_on_the_way(&self) -> Option<Ref> {
+        let s = self
+            .simulation
+            .as_ref()
+            .filter(|_| self.simulating_ambient())?;
+        self.called_service(&s.request)?.waypoint_ref()
+    }
+
+    /// Follow a request through the ztunnel of the open workload, and through
+    /// the waypoint when there is one. `None` until all of it is read.
+    fn through_ztunnel(&self, request: &Request, home: &str) -> Option<SimulatedRoute> {
+        self.ztunnel.value()?;
+        let mut resolution = simulate::resolve(&[], request, Proxy::Gateway);
+        let Some(service) = self.called_service(request) else {
+            resolution.outcome = Outcome::UnknownHost;
+            return Some(SimulatedRoute {
+                ambient: Some(AmbientWay::default()),
+                ..SimulatedRoute::new(resolution)
+            });
+        };
+        let mut way = AmbientWay {
+            service: Some((service.namespace.clone(), service.name.clone())),
+            ..AmbientWay::default()
+        };
+        let port = u64::from(request.port);
+        if !service.ports.contains(&port) {
+            resolution.outcome = Outcome::UnknownPort;
+            resolution.other_ports = service.ports.iter().map(|p| *p as u32).collect();
+        } else if let Some(id) = self.waypoint_on_the_way() {
+            if self.waypoint.of() != Some(&format!("{}/{}", id.0, id.1)) {
+                return None;
+            }
+            let (pod, view) = self.waypoint.value()?;
+            // Its routes have the full name; a wildcard has no other.
+            resolution = simulate::resolve_outbound(view, request, home);
+            way.endpoints = view.endpoints.clone();
+            way.waypoint = Some((id, pod.clone()));
+        } else if service.waypoint.is_some() {
+            // Going around it would tell something else.
+            return None;
+        } else {
+            let cluster = format!("outbound|{port}||{}", service.hostname);
+            way.endpoints = service
+                .endpoints
+                .iter()
+                .map(|e| EndpointEntry {
+                    cluster: cluster.clone(),
+                    address: e.address.clone(),
+                    port: e.ports.get(&port).copied().unwrap_or(port) as u32,
+                    health: if e.healthy { "HEALTHY" } else { "UNHEALTHY" }.to_string(),
+                    weight: 1,
+                    priority: 0,
+                    origin: None,
+                })
+                .collect();
+            resolution.outcome = Outcome::Connection {
+                tls: request.https,
+                dests: vec![PathDest {
+                    cluster,
+                    weight: 100,
+                    endpoints: Some((service.healthy(), service.endpoints.len())),
+                    destination_rule: None,
+                }],
+            };
+        }
+        Some(SimulatedRoute {
+            ambient: Some(way),
+            ..SimulatedRoute::new(resolution)
+        })
     }
 
     /// The way of a request from another network. `None` when the host is not a
@@ -383,10 +571,14 @@ impl App {
                 .filter(|d| d.weight > 0)
                 .filter_map(|d| diagnose::kubernetes_service(&d.cluster))
                 .collect(),
-            Outcome::Connection { dests, .. } if route.east_west.is_some() => dests
-                .iter()
-                .filter_map(|d| diagnose::kubernetes_service(&d.cluster))
-                .collect(),
+            Outcome::Connection { dests, .. }
+                if route.east_west.is_some() || route.ambient.is_some() =>
+            {
+                dests
+                    .iter()
+                    .filter_map(|d| diagnose::kubernetes_service(&d.cluster))
+                    .collect()
+            }
             _ => Vec::new(),
         };
         services.sort();
@@ -396,8 +588,17 @@ impl App {
             s.evidence = Some(SimulationEvidence::default());
             return;
         }
+        // The policies of a waypoint are where it is, or where the service is.
+        let mut others: Vec<String> = Vec::new();
+        if let Some(way) = &route.ambient
+            && let Some((id, _)) = &way.waypoint
+        {
+            others.push(id.0.clone());
+            others.extend(way.service.iter().map(|(ns, _)| ns.clone()));
+        }
         let mut namespaces: Vec<&str> = services.iter().map(|(ns, _)| ns.as_str()).collect();
         namespaces.extend(gateway.iter().map(|(ns, _)| ns.as_str()));
+        namespaces.extend(others.iter().map(String::as_str));
         namespaces.push(&self.profile.root_namespace);
         namespaces.sort();
         namespaces.dedup();
@@ -412,9 +613,12 @@ impl App {
             .collect();
         let client = self.client.clone();
         let root = self.profile.root_namespace.clone();
+        let istiod = self.profile.istiod_namespace.clone();
         self.spawn_logged(
             (commands.join("; "), false),
-            async move { Ok(k8s::gather_simulation(client, services, gateway, root).await) },
+            async move {
+                Ok(k8s::gather_simulation(client, services, gateway, root, istiod, others).await)
+            },
             |evidence| {
                 let errors = evidence.errors();
                 (!errors.is_empty()).then(|| errors.join("; "))
@@ -474,7 +678,8 @@ impl App {
                 };
                 let mut request = s.request.clone();
                 request.host = route.full_host.clone().unwrap_or(request.host);
-                match self.gate(evidence, &source, pod, &request, port, route.is_mutual()) {
+                let to = (pod, None);
+                match self.gate(evidence, &source, to, &request, port, route.is_mutual()) {
                     Ok(gate) => Reach::Pods(vec![(gate, 1)]),
                     Err(e) => Reach::Unknown(e),
                 }
@@ -484,7 +689,13 @@ impl App {
 
     /// What the pods of a destination do with the request.
     pub fn reach(&self, s: &Simulation, cluster: &str) -> Reach {
+        let way = s.route.as_ref().and_then(|r| r.ambient.as_ref());
         let Some(service) = diagnose::kubernetes_service(cluster) else {
+            if let Some(((ns, name), _)) = way.and_then(|w| w.waypoint.as_ref()) {
+                return Reach::Unknown(format!(
+                    "waypoint {ns}/{name} may have some for this ServiceEntry: see its Access tab"
+                ));
+            }
             // A ServiceEntry can also describe workloads of the mesh.
             let tls = self
                 .envoy
@@ -515,14 +726,18 @@ impl App {
                 None => return Reach::Loading,
             },
         };
+        let caller = match (&evidence.gateway, &self.selected_workload) {
+            (Some(_), _) => CallerKind::Gateway,
+            (None, Some(w)) if !east_west && self.is_ambient(w) => CallerKind::Ambient,
+            _ => CallerKind::Other,
+        };
         // The addresses Envoy has for the cluster tell which pods of the
         // Service are in it: a subset leaves some out.
-        let endpoints: Vec<_> = self
-            .envoy
-            .iter()
-            .flat_map(|e| &e.endpoints)
-            .filter(|e| e.cluster == cluster)
-            .collect();
+        let known = match way {
+            Some(way) => &way.endpoints[..],
+            None => self.envoy.as_ref().map_or(&[][..], |e| &e.endpoints),
+        };
+        let endpoints: Vec<_> = known.iter().filter(|e| e.cluster == cluster).collect();
         let pods = match evidence.pods.get(&service) {
             None => return Reach::Loading,
             // In a mesh of several clusters, the Service may be only in others.
@@ -543,6 +758,7 @@ impl App {
                 "the pods of this subset are not known to this sidecar".to_string(),
             );
         }
+        let called_on = envoy::parse_cluster_name(cluster).map(|c| c.port);
         let mut gates: Vec<(Gate, usize)> = Vec::new();
         for pod in pods {
             let endpoint = endpoints.iter().find(|e| e.address == pod.ip);
@@ -552,11 +768,24 @@ impl App {
             let port = endpoint.map(|e| e.port);
             let gate = if east_west && !self.as_peer(pod).in_mesh {
                 Ok(Gate::NoSidecar)
+            } else if let Some(AmbientWay {
+                service: Some(called),
+                waypoint: Some((id, _)),
+                ..
+            }) = way
+            {
+                self.waypoint_gate(
+                    evidence,
+                    (&source, id, called),
+                    pod,
+                    &route.resolution.sent,
+                    port,
+                )
             } else {
                 self.gate(
                     evidence,
                     &source,
-                    pod,
+                    (pod, Some((&service, called_on, caller))),
                     &route.resolution.sent,
                     port,
                     east_west,
@@ -588,12 +817,13 @@ impl App {
         Reach::Pods(gates)
     }
 
-    /// mTLS first, then the policies.
+    /// mTLS first, then the policies. The pod comes with the Service it was
+    /// called by, on which port of it, and by whom. `port` is the one of the pod.
     fn gate(
         &self,
         evidence: &SimulationEvidence,
         source: &Peer,
-        pod: &WorkloadInfo,
+        (pod, called): (&WorkloadInfo, Option<Called>),
         request: &Request,
         port: Option<u32>,
         any_caller: bool,
@@ -609,6 +839,7 @@ impl App {
         };
         let root = &self.profile.root_namespace;
         let mut source = source.clone();
+        let ambient = self.is_ambient(pod);
         if target.in_mesh && evidence.gateway_name() != Some((ns, &pod.name)) {
             let Some((peer_auth, missing)) = evidence.peer_auth.get(ns) else {
                 return Err(format!("PeerAuthentications of {ns} were not read"));
@@ -623,8 +854,9 @@ impl App {
                 .find(|(p, _)| Some(p) == port.map(|p| p.to_string()).as_ref());
             match own.map_or(accepts.mode, |(_, mode)| *mode) {
                 Mode::Strict if !source.in_mesh => return Ok(Gate::NoMtls),
-                // Without mTLS the caller has no identity.
-                Mode::Disable => source.in_mesh = false,
+                // Without mTLS the caller has no identity. Ambient mode has no
+                // such thing: HBONE always carries one.
+                Mode::Disable if !ambient => source.in_mesh = false,
                 _ => {}
             }
         }
@@ -636,9 +868,149 @@ impl App {
             port,
             header: &|name| request.header(name),
         };
+        if ambient {
+            return self.ambient_gate(evidence, &source, (pod, called), &call, policies);
+        }
         Ok(Gate::Policies(authz::decide(
             policies, &source, &target, &call, root,
         )))
+    }
+
+    /// A pod called through waypoint `id`, which took the request for `called`:
+    /// a route can send it on to another service.
+    fn waypoint_gate(
+        &self,
+        evidence: &SimulationEvidence,
+        (source, id, called): (&Peer, &Ref, &Ref),
+        pod: &WorkloadInfo,
+        request: &Request,
+        port: Option<u32>,
+    ) -> Result<Gate, String> {
+        let root = &self.profile.root_namespace;
+        let read = |ns: &String| match evidence.policies.get(ns) {
+            Some(Ok((policies, None))) => Ok(policies),
+            Some(Ok((_, Some(missing)))) => Err(missing.clone()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(format!("policies of {ns} were not read")),
+        };
+        // Those of the root namespace come with each of the others.
+        let mut all: BTreeMap<Ref, &AuthzPolicy> = BTreeMap::new();
+        for ns in [&id.0, &called.0] {
+            let found = read(ns)?.iter();
+            all.extend(found.map(|p| ((p.namespace.clone(), p.name.clone()), p)));
+        }
+        let call = Call {
+            method: &request.method,
+            host: &request.authority(),
+            path: request.bare_path(),
+            any_caller: false,
+            port,
+            header: &|name| request.header(name),
+        };
+        // The waypoint gets it on the port of the Service.
+        let at_waypoint = Call {
+            port: Some(request.port.into()),
+            ..call
+        };
+        let itself = self.waypoint_peer(id);
+        let target = self.as_peer(pod);
+        let own = read(&pod.namespace)?;
+        let (by, decision) = if self.is_ambient(pod) {
+            let version = evidence.ztunnels.get(&pod.enrolment.node);
+            let reads = Reads::by(version.and_then(Option::as_deref), self.istiod_version());
+            let decision = ambient::ztunnel_decides(own, &itself, &target, &call, root, reads);
+            (PodProxy::Ztunnel, decision)
+        } else {
+            let decision = authz::decide(own, &itself, &target, &call, root);
+            let by = if target.in_mesh {
+                PodProxy::Sidecar
+            } else {
+                PodProxy::None
+            };
+            (by, decision)
+        };
+        Ok(Gate::Waypoint {
+            id: id.clone(),
+            policies: ambient::waypoint_decides(
+                all.into_values(),
+                id,
+                Some(called),
+                source,
+                &at_waypoint,
+                root,
+            ),
+            pod: decision,
+            by,
+        })
+    }
+
+    /// A waypoint, as the pods it calls see it.
+    fn waypoint_peer(&self, id: &Ref) -> Peer {
+        Peer {
+            trust_domain: self.trust_domain(),
+            ..ambient::waypoint_identity(id)
+        }
+    }
+
+    /// The same for a pod in ambient mode.
+    fn ambient_gate(
+        &self,
+        evidence: &SimulationEvidence,
+        source: &Peer,
+        (pod, called): (&WorkloadInfo, Option<Called>),
+        call: &Call,
+        policies: &[AuthzPolicy],
+    ) -> Result<Gate, String> {
+        let (root, target) = (&self.profile.root_namespace, self.as_peer(pod));
+        let version = evidence.ztunnels.get(&pod.enrolment.node);
+        let reads = Reads::by(version.and_then(Option::as_deref), self.istiod_version());
+        let ztunnel =
+            |source: &Peer| ambient::ztunnel_decides(policies, source, &target, call, root, reads);
+        let found = called.and_then(|(id, port, caller)| {
+            let ev = evidence.ambient.get(id)?;
+            let (_, labels) = ev.services.iter().find(|(service, _)| service == id)?;
+            Some((id, port, caller, ev, labels))
+        });
+        let Some((service, port, caller, ev, labels)) = found else {
+            return Ok(Gate::Ztunnel {
+                decision: ztunnel(source),
+                skipped: None,
+            });
+        };
+        let goes = match caller {
+            CallerKind::Ambient => true,
+            CallerKind::Gateway => ambient::ingress_uses_waypoint(labels, &ev.namespace_labels),
+            CallerKind::Other => false,
+        };
+        match ambient::choose(ev, labels, &pod.namespace, true) {
+            Choice::Ready(id) if goes => {
+                let all = policies.iter().chain(&ev.waypoint_policies);
+                let itself = self.waypoint_peer(&id);
+                // The waypoint gets it on the port of the Service.
+                let at_waypoint = Call { port, ..*call };
+                Ok(Gate::Waypoint {
+                    policies: ambient::waypoint_decides(
+                        all,
+                        &id,
+                        Some(service),
+                        source,
+                        &at_waypoint,
+                        root,
+                    ),
+                    pod: ztunnel(&itself),
+                    by: PodProxy::Ztunnel,
+                    id,
+                })
+            }
+            Choice::Unusable(_, Unusable::Unread) if goes => Err(ev.missing.join("; ")),
+            choice => Ok(Gate::Ztunnel {
+                decision: ztunnel(source),
+                skipped: match choice {
+                    Choice::Ready(id) => Some(id),
+                    _ => None,
+                },
+            }),
+        }
     }
 }
 

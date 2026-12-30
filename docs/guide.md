@@ -60,7 +60,8 @@ or `xsel` on X11. Over SSH, or without any of them, the text goes to the termina
 | `:where reviews`            | clusters where a service runs                 |
 | `:explain UH`               | what a code of the Envoy log means            |
 | `:analyze`                  | what `istioctl analyze` finds in the namespace |
-| `:istiod`                   | health of the control plane                   |
+| `:migrate`                  | what the namespace has to change to go to ambient mode |
+| `:istiod`                   | health of the control plane, and of ztunnel on each node |
 | `:config`                   | settings for the current cluster              |
 | `:commands` `:refresh` `:q` | command log, refresh, quit                  |
 
@@ -78,10 +79,16 @@ to the best match. An empty `:` lists everything.
   polling; only that namespace is watched, so cluster size does not matter)
   with their xDS sync state (`SYNCED`/`REJECTED`/`STALE`/`NOT SENT`). Pods
   missing a sidecar in an injected namespace show `NO SIDECAR` in red
-  (ambient namespaces are exempt).
+  (ambient namespaces are exempt). Ambient is told pod by pod, from the
+  annotation istio-cni leaves once traffic goes through ztunnel: `ambient`,
+  `ambient pending`, or `NOT ENROLLED` in red when the labels ask for it and it
+  did not happen. One without a network yet is `starting`. Pods on the
+  network of the node cannot be enrolled, and show `host network`.
 - **Istio resources** — Istio CRDs in the namespace with one-line summaries,
-  routing first (VirtualService, DestinationRule, Gateway, ServiceEntry,
-  AuthorizationPolicy, PeerAuthentication, Sidecar, EnvoyFilter). The first
+  routing first (HTTPRoute, GRPCRoute, VirtualService, DestinationRule, the
+  Gateways of Istio and of the Gateway API, ServiceEntry, AuthorizationPolicy,
+  PeerAuthentication, RequestAuthentication, Sidecar, Telemetry, WasmPlugin,
+  EnvoyFilter). The first
   row counts each kind; `t` shows one at a time.
 
 - **Command log** — what the app asked the cluster, how long it took and
@@ -125,8 +132,8 @@ The focused panel grows when its list does not fit.
   everyone else. An ALLOW that a DENY cancels, or that asks for an identity
   while mTLS is off, is marked. It starts from the policies, not from the pods,
   so callers of other namespaces and clusters are there. `Enter` opens the
-  policy. Policies attached to waypoints are not considered. Assumes a single
-  trust domain.
+  policy. Assumes a single trust domain. For pods in ambient mode, see
+  [below](#access-in-ambient-mode).
 - `6` **mTLS** — the certificates the proxy really has (SPIFFE identity,
   validity, issuer, root CAs, gateway secrets), what the workload accepts
   (PeerAuthentication in effect, and which one sets it), and which outbound
@@ -142,6 +149,52 @@ The focused panel grows when its list does not fit.
   beyond the Envoy config the other tabs already use; resources from the
   bootstrap are not listed.
 
+## Access in ambient mode
+
+A pod in ambient mode can be called in more than one way, and each has another
+enforcer, so Access has a section for each:
+
+- **Through a waypoint**, one for each Service of the pod that has one, and one
+  for the IP of the pod if the waypoint takes that traffic. It enforces the
+  policies attached to it with `targetRefs` (its Gateway, the Service, or the
+  `istio-waypoint` GatewayClass from the root namespace), HTTP included.
+- **Straight to the pod**, by the ztunnel of its node. It enforces the policies
+  without `targetRefs`, and reads no HTTP. Istio drops an ALLOW rule with
+  anything of HTTP in it, so what it lists is refused. A DENY rule keeps the
+  rest, so it can refuse more than it says.
+
+A DENY rule left with nothing depends on the version of ztunnel, which is read
+from its image: it refuses everything from 1.31.6 in 1.31, from 1.32.2 in 1.32,
+and from 1.33 on; before, it has no effect. When the version cannot be read, the
+rule is marked `?`.
+
+`source.trustDomain` gets to ztunnel from Istio 1.30.9, 1.31.5 and 1.32.1 on: istiod
+turns it into principals. Before, istiod treats it as HTTP. Here it is the version of
+istiod that counts. A wildcard other than `*` or one at the end is not sent either.
+The same goes for `trustDomains` and `notTrustDomains` of a source, but there an old
+istiod leaves out only the field, and sends the rest: **an ALLOW for a namespace of
+one trust domain lets in that namespace of any other**. The box says when a rule lets
+in more than it says. Next to `principals`, `trustDomains` works only when these are
+whole names, one of them in one of the trust domains.
+
+Rules that ztunnel does not apply are marked `○`, and the box says why. Policies
+without any effect are listed on top: `CUSTOM` and `AUDIT` for ztunnel, dry runs,
+and the ones attached to something without a waypoint. It also warns when:
+
+- ztunnel refuses the waypoint, which calls the pod with an identity of its own.
+  Nothing gets through it then.
+- the waypoint can be bypassed, because ztunnel lets in others too.
+- a waypoint is asked for and not in use: it does not exist, has no address, or
+  does not admit the namespace.
+
+## Other tabs in ambient mode
+
+A pod in ambient mode has no Envoy, so these tabs show what the ztunnel of its
+node knows: the services, their waypoints and endpoints, the policies it received,
+the certificate of the pod, and the connections in its log. In the simulation,
+**Path** shows each hop, ztunnel → waypoint → ztunnel → pod, and where the
+request stops. A pod of a waypoint is an Envoy, and its tabs are those of one.
+
 ## istiod (`:istiod`, or `Enter` on the Cluster panel)
 
 Health of the control plane, from the metrics each istiod pod exposes on port
@@ -151,8 +204,14 @@ mistaken for current ones.
 
 - Replicas: connected proxies, uptime, restarts, memory, version. Warns when the
   proxies are concentrated in one replica.
-- Delivery: how long changes take to reach the proxies, rejected updates and by
+- Delivery: `push p99`, the time in which 99% of the pushes got from a change to
+  the proxies (`pilot_proxy_convergence_time`), and p50; rejected updates and by
   which pod, push errors, size of the configuration.
+- Ambient data plane, when there is a ztunnel: nodes where ztunnel or istio-cni is
+  missing, not ready or restarted, pods that ztunnel is still waiting for, and its
+  versions. A node without any of the two can only be told with permission to list
+  nodes, and a missing istio-cni with permission to list pods where it runs. The
+  nodes are read apart from istiod, and only 16 ztunnels are asked for their pods.
 - Activity: pushes by type, what triggered them, what istiod received.
 - Configuration conflicts istiod had to resolve, and resources its webhook
   rejected.
@@ -275,6 +334,25 @@ on, in Istio's default text format or JSON.
 
 With a resource open, `↑`/`↓` in the Resources panel switch to the next one.
 `Esc` goes back to the workload.
+
+## Leaving sidecars for ambient mode (`:migrate`)
+
+What the open namespace has to change first, from its resources, pods and labels.
+Nothing is changed. `Enter` opens the resource.
+
+| Code | Meaning |
+| --- | --- |
+| `ATTACH` | HTTP policies, tokens or plugins: they need `targetRefs`, to be enforced by a waypoint |
+| `WAYPOINT` | it only works with a waypoint, or changes with one |
+| `UNSUPPORTED` | nothing in ambient mode does it, such as an `EnvoyFilter` |
+| `IGNORED` | it has no effect in ambient mode |
+| `ENROLL` | labels and pods |
+
+Policies, plugins and filters whose selector picks only pods of gateways are left
+out: gateways keep their Envoy.
+
+It covers one namespace: run it in the root namespace too. Resources elsewhere that
+apply here, such as a DestinationRule of a client, are not read.
 
 ## Settings (`:config`)
 

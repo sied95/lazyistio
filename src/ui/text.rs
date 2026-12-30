@@ -1,6 +1,7 @@
 //! Text building blocks: colors, widths, wrapping, panels.
 
 use super::theme;
+use crate::mesh::envoy::Source;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -206,6 +207,11 @@ pub(super) fn error_line(err: &str) -> Line<'static> {
 
 pub(super) fn hint(text: impl Into<String>) -> Line<'static> {
     Line::from(fg(text, theme::GRAY))
+}
+
+/// `VS/reviews`, or `HR/shop/web` from another namespace.
+pub(super) fn source_label(s: &Source, home: &str) -> String {
+    format!("{}/{}", s.tag(), short_resource(&s.id, home))
 }
 
 /// `name`, or `ns/name` when the resource lives in another namespace.

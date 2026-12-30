@@ -8,6 +8,7 @@ use crate::commands::Outcome;
 use crate::k8s;
 use crate::mesh::diagnose;
 use crate::mesh::envoy::EnvoyView;
+use crate::mesh::inbound::Ref;
 use anyhow::Result;
 use ratatui::widgets::ListState;
 use std::future::Future;
@@ -114,6 +115,9 @@ impl App {
         self.authz.clear();
         self.peer_auth.clear();
         self.inbound.expire();
+        self.ambient.expire();
+        self.ztunnel.expire();
+        self.waypoint.expire();
         if self.istiod.open {
             self.spawn_istiod_fetch();
         }
@@ -208,8 +212,10 @@ impl App {
         self.resources_gen += 1;
         let generation = self.resources_gen;
         let client = self.client.clone();
-        let command =
-            format!("kubectl get vs,dr,gw,se,ap,pa,sidecars,envoyfilters -n {ns} -o yaml");
+        let command = format!(
+            "kubectl get httproutes,grpcroutes,vs,dr,gw,gateways.gateway.networking.k8s.io,se,ap,\
+             pa,ra,sidecars,telemetries,wasmplugins,envoyfilters -n {ns} -o yaml"
+        );
         let task = self.spawn_logged(
             (command, false),
             async move { k8s::fetch_istio_resources(client, &ns).await },
@@ -290,6 +296,10 @@ impl App {
         let Some(w) = &self.selected_workload else {
             return;
         };
+        if self.is_ambient(w) {
+            self.envoy_err = Some("no Envoy: this pod is in ambient mode".to_string());
+            return;
+        }
         let client = self.client.clone();
         let namespace = w.namespace.clone();
         let pod = w.name.clone();
@@ -339,9 +349,28 @@ impl App {
             return;
         };
         let key = format!("{}/{}", w.namespace, w.name);
+        let ambient = self.is_ambient(w);
         let Some(ticket) = self.logs.start(&key) else {
             return;
         };
+        if ambient {
+            let (client, w) = (self.client.clone(), w.clone());
+            let near = self.profile.istiod_namespace.clone();
+            let lines = self.profile.log_lines;
+            let command = format!(
+                "kubectl logs -n {near} <ztunnel of {}> --tail={} | grep {}",
+                w.enrolment.node,
+                k8s::shared_tail(lines),
+                w.name
+            );
+            self.spawn_logged(
+                (command, false),
+                async move { k8s::fetch_ztunnel_logs(client, w, near, lines).await },
+                |_| None,
+                move |result| AppEvent::Logs(ticket, result),
+            );
+            return;
+        }
         let client = self.client.clone();
         let namespace = w.namespace.clone();
         let pod = w.name.clone();
@@ -366,13 +395,17 @@ impl App {
         let client = self.client.clone();
         let places = self.profile.route_namespaces(&w.namespace);
         let port = self.profile.envoy_admin_port;
+        let ambient = self.is_ambient(&w).then(|| {
+            let p = &self.profile;
+            (p.istiod_namespace.clone(), p.root_namespace.clone())
+        });
         let command = format!(
             "istioctl experimental describe pod {}.{}",
             w.name, w.namespace
         );
         self.spawn_logged(
             (command, false),
-            async move { Ok(k8s::fetch_inbound(client, w, places, port).await) },
+            async move { Ok(k8s::fetch_inbound(client, w, places, port, ambient).await) },
             |found| (!found.problems.is_empty()).then(|| found.problems.join("; ")),
             move |result| AppEvent::Inbound(ticket, result),
         );
@@ -396,6 +429,93 @@ impl App {
             async move { k8s::fetch_authorization_policies(client, &ns, &root).await },
             |(_, missing)| missing.clone(),
             move |result| AppEvent::Authz(ticket, result),
+        );
+    }
+
+    pub(super) fn spawn_ambient_fetch(&mut self) {
+        let Some(w) = self.selected_workload.clone() else {
+            return;
+        };
+        if !self.has_ways(&w) {
+            return;
+        }
+        let key = format!("{}/{}", w.namespace, w.name);
+        let Some(ticket) = self.ambient.start(&key) else {
+            return;
+        };
+        let client = self.client.clone();
+        let istiod = self.profile.istiod_namespace.clone();
+        let root = self.profile.root_namespace.clone();
+        if w.is_waypoint() {
+            let port = self.profile.envoy_admin_port;
+            let command = format!(
+                "istioctl waypoint status {} -n {ns}; istioctl proxy-config clusters {}.{ns}; \
+                 kubectl get ap,se -A -o yaml",
+                w.gateway_name().unwrap_or("waypoint"),
+                w.name,
+                ns = w.namespace
+            );
+            self.spawn_logged(
+                (command, false),
+                async move { Ok(k8s::gather_waypoint(client, w, port, root).await) },
+                |ev| (!ev.missing.is_empty()).then(|| ev.missing.join("; ")),
+                move |result| AppEvent::Ambient(ticket, result),
+            );
+            return;
+        }
+        let command = format!(
+            "kubectl get ns {ns} --show-labels; kubectl get svc,gtw -n {ns} -o yaml; \
+             kubectl get gatewayclass --show-labels; kubectl get pods -A -l app=ztunnel -o wide",
+            ns = w.namespace
+        );
+        self.spawn_logged(
+            (command, false),
+            async move { Ok(k8s::gather_ambient(client, w, istiod, root).await) },
+            |ev| (!ev.missing.is_empty()).then(|| ev.missing.join("; ")),
+            move |result| AppEvent::Ambient(ticket, result),
+        );
+    }
+
+    pub(super) fn spawn_ztunnel_fetch(&mut self) {
+        let Some(w) = self.selected_workload.clone() else {
+            return;
+        };
+        if !self.is_ambient(&w) {
+            return;
+        }
+        let key = format!("{}/{}", w.namespace, w.name);
+        let Some(ticket) = self.ztunnel.start(&key) else {
+            return;
+        };
+        let client = self.client.clone();
+        let near = self.profile.istiod_namespace.clone();
+        let command = format!(
+            "istioctl ztunnel-config all --node {} -o json",
+            w.enrolment.node
+        );
+        self.spawn_logged(
+            (command, false),
+            async move { k8s::fetch_ztunnel(client, w, near).await },
+            |_| None,
+            move |result| AppEvent::Ztunnel(ticket, result),
+        );
+    }
+
+    fn spawn_waypoint_fetch(&mut self, id: Ref) {
+        let Some(ticket) = self.waypoint.start(&format!("{}/{}", id.0, id.1)) else {
+            return;
+        };
+        let client = self.client.clone();
+        let port = self.profile.envoy_admin_port;
+        let command = format!(
+            "istioctl proxy-config all deploy/{} -n {} -o json",
+            id.1, id.0
+        );
+        self.spawn_logged(
+            (command, false),
+            async move { k8s::fetch_waypoint(client, id, port).await },
+            |_| None,
+            move |result| AppEvent::Waypoint(ticket, result),
         );
     }
 
@@ -472,7 +592,8 @@ impl App {
         self.spawn_sync_fetch();
 
         // Slow, and it reads the whole namespace: only when asked for.
-        if self.analysis.open || self.analysis.due {
+        self.check_migration();
+        if (self.analysis.open && !self.analysis.migration) || self.analysis.due {
             self.spawn_analyze_fetch();
         }
 
@@ -485,9 +606,18 @@ impl App {
             self.spawn_inbound_fetch();
         }
 
+        let tab = !matches!(self.detail_tab, LOGS_TAB | ACCESS_TAB) && !self.showing_inbound();
+        if tab || self.simulating_ambient() {
+            self.spawn_ztunnel_fetch();
+        }
+        if let Some(id) = self.waypoint_on_the_way() {
+            self.spawn_waypoint_fetch(id);
+        }
+
         if self.detail_tab == ACCESS_TAB {
             self.spawn_authz_fetch();
             self.spawn_peer_auth_fetch();
+            self.spawn_ambient_fetch();
         }
 
         if self.detail_tab == MTLS_TAB {

@@ -5,7 +5,7 @@
 //! VirtualServices that route to them, the gateways those are bound to, and
 //! the routes the gateway pods actually have.
 
-use crate::mesh::envoy::{self, PathAction, PathDest, PathRoute, RouteRow};
+use crate::mesh::envoy::{self, PathAction, PathDest, PathRoute, RouteRow, Source};
 use crate::mesh::gateway::{self, Scenario};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -24,8 +24,17 @@ pub struct Inbound {
     pub gateway_routes: Vec<GatewayRoutes>,
     /// Gateways that let other networks of the mesh in.
     pub east_west: Vec<EastWest>,
+    /// Only for a pod in ambient mode.
+    pub ambient: Option<ByAmbient>,
     /// What could not be read; the picture is then incomplete.
     pub problems: Vec<String>,
+}
+
+/// How callers in ambient mode get to a pod.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ByAmbient {
+    /// Each with the routes it has for the services of the pod.
+    pub waypoints: Vec<GatewayEntry>,
 }
 
 /// A Gateway in `AUTO_PASSTHROUGH` mode (east-west): it passes the mTLS
@@ -72,10 +81,10 @@ impl EastWest {
     }
 }
 
-/// One VirtualService that routes to the services.
+/// One VirtualService, or route of the Gateway API, that leads to the services.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
-    pub virtual_service: Ref,
+    pub source: Source,
     pub hosts: Vec<String>,
     /// Applies to calls from inside the mesh.
     pub mesh: bool,
@@ -161,7 +170,7 @@ pub fn tls_rows(vs: &Value) -> Vec<RouteRow> {
                     merged: 0,
                     route: PathRoute {
                         match_: "TLS (SNI)".to_string(),
-                        virtual_service: Some(id.clone()),
+                        source: Some(Source::virtual_service(id.clone())),
                         action: PathAction::Forward(dests.clone()),
                     },
                     spec: Default::default(),
@@ -243,10 +252,10 @@ pub fn gateways_of(vs: &Value) -> (bool, Vec<Ref>) {
     (names.contains(&"mesh"), gateways)
 }
 
-/// Rows that come from a VirtualService.
-pub fn rows_from(rows: &[RouteRow], virtual_service: &Ref) -> Vec<RouteRow> {
+/// Rows that come from a resource.
+pub fn rows_from(rows: &[RouteRow], source: &Source) -> Vec<RouteRow> {
     rows.iter()
-        .filter(|r| r.route.virtual_service.as_ref() == Some(virtual_service))
+        .filter(|r| r.route.source.as_ref() == Some(source))
         .cloned()
         .collect()
 }
@@ -265,6 +274,10 @@ pub enum Origin<'a> {
     EastWest { gateway: &'a Ref },
     /// Another pod with a sidecar.
     Mesh,
+    /// Another pod in ambient mode, by the waypoint of the service.
+    Waypoint { id: &'a Ref, pod: Option<&'a Ref> },
+    /// The same without a waypoint: ztunnel picks a pod of the service.
+    Ztunnel,
 }
 
 /// A row of the Routes tab, on either of its sides.
@@ -280,7 +293,7 @@ pub struct TableRow<'a> {
 /// is what the sidecar of the pod knows; mesh rules are the same in every
 /// sidecar.
 pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<TableRow<'a>> {
-    let blank = |vhost: String, vs: Option<Ref>, action: PathAction| {
+    let blank = |vhost: String, source: Option<Source>, action: PathAction| {
         Cow::Owned(RouteRow {
             config: String::new(),
             listeners: Vec::new(),
@@ -288,7 +301,7 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
             merged: 0,
             route: PathRoute {
                 match_: "/*".to_string(),
-                virtual_service: vs,
+                source,
                 action,
             },
             spec: Default::default(),
@@ -298,7 +311,7 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
         from,
         route: blank(
             entry.hosts.join(", "),
-            Some(entry.virtual_service.clone()),
+            Some(entry.source.clone()),
             PathAction::Forward(Vec::new()),
         ),
         problem: Some(problem.to_string()),
@@ -340,7 +353,7 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
                 let rows = if rows.is_empty() { &entry.tls } else { rows };
                 if rows.is_empty() {
                     let why = if entry.http {
-                        "gateway Envoy has no route from this VS"
+                        "gateway Envoy has no route from this resource"
                     } else {
                         "TCP rules are not shown here"
                     };
@@ -397,11 +410,16 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
         }
     }
 
+    if let Some(ambient) = &found.ambient {
+        by_ambient(found, ambient, ns, &mut out);
+        return out;
+    }
+
     let ours = |d: &PathDest| is_ours(&d.cluster, ns, &found.services);
     let mesh: Vec<&Entry> = found.entries.iter().filter(|e| e.mesh).collect();
     let from_mesh_vs = |r: &RouteRow| {
-        let vs = r.route.virtual_service.as_ref();
-        vs.is_some_and(|vs| mesh.iter().any(|e| e.virtual_service == *vs))
+        let source = r.route.source.as_ref();
+        source.is_some_and(|s| mesh.iter().any(|e| e.source == *s))
     };
     let before = out.len();
     out.extend(
@@ -416,7 +434,7 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
     for entry in &mesh {
         let known = own
             .iter()
-            .any(|r| r.route.virtual_service.as_ref() == Some(&entry.virtual_service));
+            .any(|r| r.route.source.as_ref() == Some(&entry.source));
         if !known {
             out.push(missing(entry, Origin::Mesh, "host unknown to this sidecar"));
         }
@@ -437,6 +455,147 @@ pub fn table<'a>(found: &'a Inbound, own: &'a [RouteRow], ns: &str) -> Vec<Table
         }));
     }
     out
+}
+
+/// Calls from inside the mesh to a pod in ambient mode.
+fn by_ambient<'a>(
+    found: &'a Inbound,
+    ambient: &'a ByAmbient,
+    ns: &str,
+    out: &mut Vec<TableRow<'a>>,
+) {
+    let plain = |from, vhost: &str, source, problem: Option<&str>| {
+        let dest = PathDest {
+            cluster: vhost.to_string(),
+            weight: 100,
+            endpoints: None,
+            destination_rule: None,
+        };
+        let dests = if problem.is_none() {
+            vec![dest]
+        } else {
+            vec![]
+        };
+        TableRow {
+            from,
+            route: Cow::Owned(RouteRow {
+                config: String::new(),
+                listeners: Vec::new(),
+                vhost: vhost.to_string(),
+                merged: 0,
+                route: PathRoute {
+                    match_: "/*".to_string(),
+                    source,
+                    action: PathAction::Forward(dests),
+                },
+                spec: Default::default(),
+            }),
+            problem: problem.map(String::from),
+        }
+    };
+    let mut routed: Vec<&str> = Vec::new();
+    for w in &ambient.waypoints {
+        match &w.routes {
+            Ok((pod, rows)) => {
+                let from = Origin::Waypoint {
+                    id: &w.gateway,
+                    pod: Some(pod),
+                };
+                routed.extend(rows.iter().map(|r| r.vhost.as_str()));
+                out.extend(rows.iter().map(|r| TableRow {
+                    from,
+                    route: Cow::Borrowed(r),
+                    problem: None,
+                }));
+            }
+            Err(why) => {
+                let from = Origin::Waypoint {
+                    id: &w.gateway,
+                    pod: None,
+                };
+                out.push(plain(from, "", None, Some(why)));
+            }
+        }
+    }
+    let unread = ambient.waypoints.iter().any(|w| w.routes.is_err());
+    for name in &found.services {
+        let host = format!("{name}.{ns}.");
+        if !unread && !routed.iter().any(|vhost| vhost.starts_with(&host)) {
+            out.push(plain(Origin::Ztunnel, name, None, None));
+        }
+    }
+    // Someone wrote them for calls that ztunnel does not route.
+    let known = |e: &Entry| {
+        let rows = ambient
+            .waypoints
+            .iter()
+            .filter_map(|w| w.routes.as_ref().ok());
+        let mut rows = rows.flat_map(|(_, rows)| rows);
+        rows.any(|r| r.route.source.as_ref() == Some(&e.source))
+    };
+    for e in found
+        .entries
+        .iter()
+        .filter(|e| e.mesh && !unread && !known(e))
+    {
+        let why = "no waypoint applies it: only callers with a sidecar do";
+        let source = Some(e.source.clone());
+        out.push(plain(
+            Origin::Ztunnel,
+            &e.hosts.join(", "),
+            source,
+            Some(why),
+        ));
+    }
+}
+
+/// Rows of a waypoint for calls to the services of a pod, or that end there.
+pub fn rows_for(rows: Vec<RouteRow>, ns: &str, services: &[String]) -> Vec<RouteRow> {
+    let ours = |r: &RouteRow| {
+        let named = |s: &String| r.vhost.starts_with(&format!("{s}.{ns}."));
+        let ends = |d: &PathDest| is_ours(&d.cluster, ns, services);
+        services.iter().any(named) || envoy::destinations(&r.route).iter().any(ends)
+    };
+    rows.into_iter().filter(ours).collect()
+}
+
+/// Whether a route of the Gateway API sends traffic to a service of `ns`.
+pub fn route_leads_to(route: &Value, ns: &str, services: &[String]) -> bool {
+    let from = route["metadata"]["namespace"].as_str().unwrap_or("");
+    let rules = route["spec"]["rules"].as_array().into_iter().flatten();
+    let mut to = rules.flat_map(|r| r["backendRefs"].as_array().into_iter().flatten());
+    to.any(|b| {
+        b["kind"].as_str().unwrap_or("Service") == "Service"
+            && b["namespace"].as_str().unwrap_or(from) == ns
+            && b["name"]
+                .as_str()
+                .is_some_and(|n| services.iter().any(|s| s == n))
+    })
+}
+
+/// `(Services it is attached to, Gateways)` of a route of the Gateway API.
+pub fn parents_of(route: &Value) -> (Vec<Ref>, Vec<Ref>) {
+    let from = route["metadata"]["namespace"].as_str().unwrap_or("");
+    let (mut services, mut gateways) = (Vec::new(), Vec::new());
+    for p in route["spec"]["parentRefs"].as_array().into_iter().flatten() {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        let id = (
+            p["namespace"].as_str().unwrap_or(from).to_string(),
+            name.to_string(),
+        );
+        let out = match p["kind"].as_str().unwrap_or("Gateway") {
+            "Gateway" => &mut gateways,
+            "Service" => &mut services,
+            _ => continue,
+        };
+        // Once for each listener or port it names.
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    (services, gateways)
 }
 
 /// Whether a cluster is one of the services of the pod, whatever the subset.
@@ -550,7 +709,7 @@ mod tests {
             spec: Default::default(),
             route: PathRoute {
                 match_: "/*".into(),
-                virtual_service: vs.cloned(),
+                source: vs.cloned().map(Source::virtual_service),
                 action: PathAction::Forward(dests.collect()),
             },
         }
@@ -578,12 +737,13 @@ mod tests {
             routes,
         };
         let mut found = Inbound {
+            ambient: None,
             east_west: Vec::new(),
             services: vec!["relay".into()],
             gateway_routes: vec![],
             problems: vec![],
             entries: vec![Entry {
-                virtual_service: vs.clone(),
+                source: Source::virtual_service(vs.clone()),
                 hosts: vec!["relay.example.com".into()],
                 mesh: false,
                 http: true,
@@ -642,7 +802,7 @@ mod tests {
         let found = Inbound {
             services: vec!["relay".into()],
             entries: vec![Entry {
-                virtual_service: ("shop".into(), "relay".into()),
+                source: Source::virtual_service(("shop".into(), "relay".into())),
                 hosts: vec!["relay".into()],
                 mesh: false,
                 http: true,
@@ -672,5 +832,89 @@ mod tests {
             envoy::destinations(&rows[0].route)[0].cluster,
             "outbound|5432||db.shop.svc.cluster.local"
         );
+    }
+
+    #[test]
+    fn routes_of_the_gateway_api() {
+        let route = json!({"metadata": {"namespace": "shop", "name": "web"}, "spec": {
+            "parentRefs": [{"name": "edge", "namespace": "infra", "sectionName": "a"},
+                {"name": "edge", "namespace": "infra", "sectionName": "b"},
+                {"group": "", "kind": "Service", "name": "web"}],
+            "rules": [{"backendRefs": [{"name": "web", "port": 80}, {"name": "far", "namespace": "other"}]}]}});
+        let r = |ns: &str, name: &str| (ns.to_string(), name.to_string());
+        assert_eq!(
+            parents_of(&route),
+            (vec![r("shop", "web")], vec![r("infra", "edge")])
+        );
+        assert!(route_leads_to(&route, "shop", &["web".into()]));
+        assert!(route_leads_to(&route, "other", &["far".into()]));
+        assert!(!route_leads_to(&route, "shop", &["far".into()]));
+    }
+
+    #[test]
+    fn ambient_callers_go_by_the_waypoint_or_by_ztunnel() {
+        let r = |ns: &str, name: &str| (ns.to_string(), name.to_string());
+        let host = "web.shop.svc.cluster.local:80";
+        let rows = vec![
+            row(
+                host,
+                None,
+                &["inbound-vip|80|http|web.shop.svc.cluster.local"],
+            ),
+            row(
+                "no.shop.svc.cluster.local:80",
+                None,
+                &["inbound-vip|80|http|no.shop.svc.cluster.local"],
+            ),
+        ];
+        let services = vec!["direct".to_string(), "web".to_string()];
+        let rows = rows_for(rows, "shop", &services);
+        let entry = Entry {
+            source: Source::http_route(r("shop", "lost")),
+            hosts: vec!["direct".into()],
+            mesh: true,
+            http: true,
+            tls: vec![],
+            gateways: vec![],
+        };
+        let id = r("shop", "waypoint");
+        let waypoint = |routes| GatewayEntry {
+            gateway: r("shop", "waypoint"),
+            routes,
+        };
+        let mut found = Inbound {
+            services,
+            entries: vec![entry],
+            ambient: Some(ByAmbient {
+                waypoints: vec![waypoint(Ok((r("shop", "wp-1"), rows)))],
+            }),
+            ..Default::default()
+        };
+        let pod = r("shop", "wp-1");
+        let table_rows = table(&found, &[], "shop");
+        let shown: Vec<_> = table_rows
+            .iter()
+            .map(|r| (r.from, r.route.vhost.as_str(), r.problem.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    Origin::Waypoint {
+                        id: &id,
+                        pod: Some(&pod)
+                    },
+                    host,
+                    false
+                ),
+                (Origin::Ztunnel, "direct", false),
+                (Origin::Ztunnel, "direct", true),
+            ]
+        );
+        // What the waypoint has is not known: nothing is said of the rest.
+        found.ambient = Some(ByAmbient {
+            waypoints: vec![waypoint(Err("no pod".into()))],
+        });
+        assert_eq!(table(&found, &[], "shop").len(), 1);
     }
 }

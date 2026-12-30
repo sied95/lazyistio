@@ -144,6 +144,12 @@ pub(super) fn push_accepts(text: &mut Vec<Line<'static>>, app: &App, w: &Workloa
     let about = |mode: Mode| match mode {
         Mode::Strict => ("●", theme::GREEN, "only mTLS is accepted"),
         Mode::Permissive => ("▲", theme::YELLOW, "mTLS and plaintext are accepted"),
+        // HBONE always comes with mTLS: ztunnel does not read this mode.
+        Mode::Disable if app.is_ambient(w) => (
+            "▲",
+            theme::YELLOW,
+            "not supported in ambient mode, and ignored: mTLS and plaintext are accepted",
+        ),
         Mode::Disable => (
             "▲",
             theme::YELLOW,

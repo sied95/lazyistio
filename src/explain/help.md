@@ -35,6 +35,11 @@ Pods of the namespace, updated live, and whether each proxy has the latest confi
 - ▲ STALE | istiod sent something that the proxy did not confirm; the type follows (CDS, RDS…)
 - ✗ NOT SENT | istiod has not sent any configuration to it
 - ✗ NO SIDECAR | the namespace is injected, but this pod is not
+- ambient | in the mesh through the ztunnel of its node, without a sidecar
+- ▲ ambient pending | on its way to be ambient
+- ○ starting | its labels ask for ambient, and it has no network yet
+- ✗ NOT ENROLLED | its labels ask for ambient, but its traffic does not go through ztunnel
+- host network | its labels ask for ambient, which does not cover pods on the network of the node
 - ○ sync ? | istiod did not report on this pod
 
 # resources | Istio resources
@@ -125,6 +130,7 @@ Both sides show up: requests this pod made and requests it received.
 # access | Access
 Who can call this pod: what its AuthorizationPolicies let in, one row for each caller they name. DENY rules come first, because they always win; the last row is everyone the rules do not mention. The line on top is what comes before any policy: whether mTLS is required.
 It is read from the policies, so callers from other namespaces and clusters are there too. For one precise request, simulate it (s on Routes).
+In ambient mode there is a section for each way to get to the pod. ztunnel enforces the policies without targetRefs, and does not read HTTP; a waypoint enforces the ones attached to it, only on what goes through it.
 ## Keys
 - ↑↓ | choose a rule
 - enter | open its policy
@@ -133,8 +139,8 @@ It is read from the policies, so callers from other namespaces and clusters are 
 ## Symbols
 - ✓ | gets in, with the request shown
 - ✗ | refused by a DENY rule, or for not being in any ALLOW rule
-- ? | an external authorizer decides
-- ○ | rule that matches nobody
+- ? | an external authorizer decides, or it depends on the version of ztunnel
+- ○ | rule that matches nobody, or that ztunnel does not apply
 
 # analyze | Analyze
 What istioctl analyze says about the configuration of the namespace. It checks the resources, not the traffic, and only runs when asked for here.
@@ -147,6 +153,19 @@ From then on, the resources with problems are marked in Istio resources, and r r
 ## Symbols
 - ✗ | error: it does not work as written
 - ▲ | warning: it may not do what is expected
+- ○ | worth knowing
+
+# migrate | To ambient mode
+What this namespace has to change to leave sidecars for ambient mode, from its resources, pods and labels. Nothing is changed. Resources of the root namespace apply here too, and are checked there.
+ATTACH needs targetRefs, WAYPOINT needs a waypoint, UNSUPPORTED has no equivalent, IGNORED has no effect, and ENROLL is about labels and pods.
+## Keys
+- ↑↓ | choose a message
+- enter | open its resource
+- / | filter by code, resource or text
+- esc | close
+## Symbols
+- ✗ | it stops working, or is no longer enforced
+- ▲ | it changes, or needs a waypoint
 - ○ | worth knowing
 
 # mtls | mTLS
@@ -226,7 +245,7 @@ Hosts and routes in the Envoy of one ready pod of this gateway, and where each o
 - esc | back to the gateways
 
 # istiod | istiod
-Health of the control plane, from its own metrics: replicas, connected proxies, rejected configuration and how long pushes take. Read when opened, and again with r. The second reading tells what is happening now from what happened before.
+Health of the control plane, from its own metrics: replicas, connected proxies, rejected configuration and how long pushes take (push p99: 99% of them get from a change to the proxy within that). Read when opened, and again with r. The second reading tells what is happening now from what happened before.
 ## Keys
 - ↑↓ | scroll
 - esc | close

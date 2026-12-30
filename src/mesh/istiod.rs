@@ -23,7 +23,8 @@ pub struct Metrics {
 impl Metrics {
     /// Parse the Prometheus text format, keeping what is used here.
     pub fn parse(text: &str) -> Self {
-        const USED: [&str; 7] = [
+        const USED: [&str; 8] = [
+            "workload_manager_",
             "pilot_",
             "citadel_",
             "galley_",
@@ -364,19 +365,22 @@ pub fn checks(total: &Metrics, new: Option<&Metrics>, now: i64) -> Vec<Section> 
         "since the last reading"
     };
     let queue = source.quantile("pilot_proxy_queue_time", 0.99);
-    let mut propagation = Check {
-        label: "propagation",
+    let mut push_time = Check {
+        label: "push p99",
         level,
-        text: format!(
-            "half of the updates in {}, 99% in {}, {when}",
-            bound(source.quantile(convergence, 0.5), "30s"),
-            bound(p99, "30s")
-        ),
+        text: match p99 {
+            None => "no pushes yet".to_string(),
+            Some(_) => format!(
+                "{} from a change to the proxies · p50 {} · {when}",
+                bound(p99, "30s"),
+                bound(source.quantile(convergence, 0.5), "30s")
+            ),
+        },
         notes: Vec::new(),
     };
     if level >= Level::Warning {
-        propagation.notes = vec![
-            format!("time in the push queue: 99% in {}", bound(queue, "30s")),
+        push_time.notes = vec![
+            format!("p99 of the wait in the push queue: {}", bound(queue, "30s")),
             "check CPU throttling and memory of istiod, the number of replicas, and how much each proxy receives (Sidecar resources narrow it)".to_string(),
         ];
     }
@@ -432,7 +436,7 @@ pub fn checks(total: &Metrics, new: Option<&Metrics>, now: i64) -> Vec<Section> 
     let delivery = Section {
         title: "Delivery to the proxies",
         checks: vec![
-            propagation,
+            push_time,
             error(
                 "rejected",
                 "updates rejected by proxies",
@@ -681,7 +685,14 @@ broken{
         let rejected = check(&first, "rejected");
         assert_eq!(rejected.level, Level::Warning);
         assert_eq!(rejected.notes[0], "RDS by relay-1.shop (INVALID_ARGUMENT)");
-        assert_eq!(check(&first, "propagation").level, Level::Ok);
+        let push = check(&first, "push p99");
+        assert_eq!(push.level, Level::Ok);
+        assert_eq!(
+            push.text,
+            "≤ 1s from a change to the proxies · p50 ≤ 0.1s · since istiod started"
+        );
+        let idle = checks(&Metrics::parse("pilot_xds 1"), None, now);
+        assert_eq!(check(&idle, "push p99").text, "no pushes yet");
         assert_eq!(check(&first, "pushes").text, "EDS 1500 · CDS 100");
         assert_eq!(check(&first, "root CA").level, Level::Warning);
         assert_eq!(check(&first, "injection").level, Level::Ok);
@@ -697,7 +708,7 @@ broken{
         );
         // Nothing was pushed in between: the times since the start are shown.
         assert!(
-            check(&later, "propagation")
+            check(&later, "push p99")
                 .text
                 .ends_with("since istiod started")
         );
@@ -714,11 +725,11 @@ broken{
     #[rstest]
     #[case("30", Level::Warning)]
     #[case("+Inf", Level::Bad)]
-    fn slow_propagation(#[case] bucket: &str, #[case] expected: Level) {
+    fn slow_pushes(#[case] bucket: &str, #[case] expected: Level) {
         let text = format!(
             "pilot_proxy_convergence_time_bucket{{le=\"1\"}} 90\npilot_proxy_convergence_time_bucket{{le=\"{bucket}\"}} 100"
         );
-        let found = check(&checks(&Metrics::parse(&text), None, 0), "propagation");
+        let found = check(&checks(&Metrics::parse(&text), None, 0), "push p99");
         assert_eq!(found.level, expected);
         assert_eq!(found.notes.len(), 2);
     }

@@ -1,11 +1,12 @@
 //! What is selected, filtered and visible.
 
-use super::{App, LOGS_TAB, ROUTES_TAB};
-use crate::k8s::{self, IstioResource, WorkloadInfo};
+use super::{App, ClusterState, LOGS_TAB, ROUTES_TAB};
+use crate::k8s::{self, DataPlane, IstioResource, WorkloadInfo};
 use crate::mesh::authz::Peer;
 use crate::mesh::diagnose;
 use crate::mesh::envoy::{self, EndpointEntry, RouteRow};
 use crate::mesh::inbound::{self, Origin, TableRow};
+use crate::mesh::mtls;
 use crate::palette::KINDS;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -18,12 +19,12 @@ pub(super) fn has_text(text: &str, filter: &str) -> bool {
 /// Names of `home` also count the way they are shown.
 pub(super) fn route_has_text(r: &RouteRow, filter: &str, home: &str) -> bool {
     let destinations = envoy::destinations(&r.route);
-    let source = r.route.virtual_service.as_ref();
+    let source = r.route.source.as_ref();
     has_text(&r.vhost, filter)
         || has_text(&envoy::short_vhost(&r.vhost, home), filter)
         || has_text(&r.route.match_, filter)
         || destinations.iter().any(|d| has_text(&d.cluster, filter))
-        || source.is_some_and(|(_, vs)| has_text(vs, filter))
+        || source.is_some_and(|s| has_text(&s.id.1, filter))
 }
 
 /// How an endpoint of another cluster is reached.
@@ -254,16 +255,50 @@ impl App {
         !places.is_empty() && places.iter().all(|p| p.remote.is_some())
     }
 
-    pub fn as_peer(&self, w: &WorkloadInfo) -> Peer {
-        let ambient = self
+    pub fn data_plane(&self, w: &WorkloadInfo) -> DataPlane {
+        let ns_ambient = self
             .namespaces
             .iter()
             .any(|ns| ns.name == w.namespace && ns.ambient);
+        w.data_plane(ns_ambient)
+    }
+
+    /// Whether ztunnel carries the traffic of this pod, or is about to.
+    pub fn is_ambient(&self, w: &WorkloadInfo) -> bool {
+        matches!(self.data_plane(w), DataPlane::Ambient | DataPlane::Pending)
+    }
+
+    /// Whether its Access tab has a section for each way in, or out.
+    pub fn has_ways(&self, w: &WorkloadInfo) -> bool {
+        self.is_ambient(w) || w.is_waypoint()
+    }
+
+    /// Its version tells what it sends to ztunnel.
+    pub(super) fn istiod_version(&self) -> Option<&str> {
+        match &self.cluster {
+            ClusterState::Loaded(info) => info.istiod.version.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Of the mesh, as the certificate of the open pod has it.
+    pub(super) fn trust_domain(&self) -> Option<String> {
+        let secrets = match (&self.envoy, self.ztunnel.value()) {
+            (Some(envoy), _) => &envoy.secrets,
+            (None, Some(ztunnel)) => &ztunnel.secrets,
+            (None, None) => return None,
+        };
+        let own = secrets.iter().find(|s| s.name == mtls::IDENTITY)?;
+        own.certs.first()?.trust_domain().map(String::from)
+    }
+
+    pub fn as_peer(&self, w: &WorkloadInfo) -> Peer {
         Peer {
             namespace: w.namespace.clone(),
             service_account: w.service_account.clone(),
             labels: w.labels.clone(),
-            in_mesh: w.has_sidecar || ambient,
+            in_mesh: w.has_sidecar || self.is_ambient(w),
+            trust_domain: self.trust_domain(),
         }
     }
 

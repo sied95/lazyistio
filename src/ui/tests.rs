@@ -18,9 +18,10 @@ use crate::app::{
 use crate::commands::Outcome;
 use crate::config::{self, Finding, Setting};
 use crate::k8s::{
-    self, ClusterInfo, Injection, IstioResource, IstiodProbe, NamespaceInfo, SimulationEvidence,
-    WorkloadInfo,
+    self, ClusterInfo, Enrolment, Injection, IstioResource, IstiodProbe, NamespaceInfo,
+    Redirection, SimulationEvidence, WorkloadInfo,
 };
+use crate::mesh::ambient::{Evidence as AmbientEvidence, WaypointGateway};
 use crate::mesh::analyze::{AnalyzeMessage, Severity};
 use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::{self, Evidence, PodFacts};
@@ -56,6 +57,7 @@ fn workload(name: &str, sa: &str, has_sidecar: bool) -> WorkloadInfo {
             .map(|(value, key)| (key.to_string(), value.to_string()))
             .collect(),
         ip: String::new(),
+        enrolment: Default::default(),
     }
 }
 
@@ -611,6 +613,7 @@ fn app_with_canary() -> App {
             services: vec!["cart-service".into()],
             problems: vec![],
             east_west: vec![],
+            ambient: None,
             gateway_routes: vec![inbound::GatewayRoutes {
                 gateway: ("edge".into(), "public".into()),
                 pod: ("istio-ingress".into(), "ingress-7d4-abcde".into()),
@@ -619,7 +622,7 @@ fn app_with_canary() -> App {
                 {"port": {"number": 80, "name": "web", "protocol": "HTTP"}, "hosts": ["*"]}]}})),
             }],
             entries: vec![inbound::Entry {
-                virtual_service: own_ref.clone(),
+                source: envoy::Source::virtual_service(own_ref.clone()),
                 hosts: vec!["cart-service.services.example.com".into()],
                 mesh: true,
                 http: true,
@@ -629,7 +632,10 @@ fn app_with_canary() -> App {
                         gateway: ("edge".into(), "public".into()),
                         routes: Ok((
                             ("istio-ingress".into(), "ingress-7d4-abcde".into()),
-                            inbound::rows_from(&gateway, &own_ref),
+                            inbound::rows_from(
+                                &gateway,
+                                &envoy::Source::virtual_service(own_ref.clone()),
+                            ),
                         )),
                     },
                     GatewayEntry {
@@ -698,7 +704,7 @@ async fn inbound_side_is_plain_when_nothing_was_configured() {
         .push("VirtualServices in istio-system: forbidden".into());
     let screen = draw(&mut app, 120, 36);
     row(&screen, "▲ results may be incomplete");
-    row(&screen, "no VirtualService in default or istio-system");
+    row(&screen, "no VirtualService or HTTPRoute in default");
     row(&screen, "When another pod calls cart-service");
     app.inbound = Loaded::default();
     row(&draw(&mut app, 120, 36), "resolving services");
@@ -1239,6 +1245,7 @@ fn simulated(
             .into(),
         peer_auth: everywhere.map(|ns| (ns, (peer_auth.clone(), None))).into(),
         gateway: through.map(Ok),
+        ..Default::default()
     }
 }
 
@@ -2146,7 +2153,7 @@ async fn screens_of_istiod(#[values((80, 24), (120, 36), (180, 50))] (w, h): (u1
         "{screen}"
     );
     row(&screen, "▲ the results below cover 1 of 2");
-    row(&screen, "● propagation");
+    row(&screen, "● push p99     ≤ 0.5s");
     row(&screen, "08:00 UTC · r reads again");
 
     let worse = format!(
@@ -3357,6 +3364,7 @@ async fn help_has_every_key_of_the_bottom_line() {
         ":istiod\n",
         ":config\n",
         ":analyze\n",
+        ":migrate\n",
     ] {
         press(&mut app, command);
         check(&mut app);
@@ -3554,4 +3562,931 @@ async fn analysis_marks_the_resources(
     assert_eq!(app.visible_messages().len(), 1);
     press(&mut app, "\x1b\x1b");
     assert!(!app.analysis.open && app.analyze.value().is_some());
+}
+
+fn enrolment(redirection: Redirection) -> Enrolment {
+    Enrolment {
+        redirection,
+        node: "node-1".into(),
+        ..Default::default()
+    }
+}
+
+/// bookinfo in ambient mode, with reviews-v1 open.
+fn ambient_app() -> App {
+    let mut app = app();
+    app.namespaces[0].injection = Injection::Disabled;
+    app.namespaces[0].ambient = true;
+    for w in &mut app.workloads {
+        w.has_sidecar = false;
+        w.proxy_version = None;
+        w.enrolment = enrolment(Redirection::Enabled);
+    }
+    app.sync = Loaded::ready("default", vec![]);
+    app.envoy = None;
+    app.workloads_list.select(Some(4));
+    app.selected_workload = Some(app.workloads[4].clone());
+    app.focus = Focus::Detail;
+    app
+}
+
+#[tokio::test]
+async fn workloads_show_their_data_plane() {
+    let mut app = ambient_app();
+    app.workloads[1].enrolment = enrolment(Redirection::No);
+    app.workloads[2].enrolment = enrolment(Redirection::Pending);
+    app.workloads[3].enrolment = Enrolment {
+        host_network: true,
+        ..enrolment(Redirection::No)
+    };
+    let screen = draw(&mut app, 180, 50);
+    assert!(row(&screen, "legacy-batch").contains("✗ NOT ENROLLED"));
+    assert!(row(&screen, "▲ ambient pending").contains("productpage"));
+    assert!(row(&screen, "host network").contains("ratings"));
+    assert!(row(&screen, "details-v1").contains(" ambient"));
+}
+
+#[tokio::test]
+async fn ambient_pods_are_not_asked_for_an_envoy() {
+    const NOTICE: &str = "reading the ztunnel of its node";
+    let mut app = ambient_app();
+    // What the fixture already has in the log does not count.
+    let before = app.commands.entries().len();
+    app.select_highlighted_workload();
+    let asked = |app: &App| {
+        let all = app.commands.entries();
+        all[before..]
+            .iter()
+            .any(|c| c.text.contains("proxy-config") || c.text.contains("istio-proxy"))
+    };
+    for tab in ["1", "2", "3", "6", "7"] {
+        press(&mut app, tab);
+        app.fetch_what_shows();
+        let screen = draw(&mut app, 180, 50);
+        row(&screen, NOTICE);
+        assert!(!screen.contains("✗ unable to read"), "{screen}");
+    }
+    assert!(!asked(&app));
+    // The Inbound side does not come from the pod: it still works.
+    press(&mut app, "1e");
+    assert!(!draw(&mut app, 180, 50).contains(NOTICE));
+    // A sidecar is still asked.
+    app.workloads[4].has_sidecar = true;
+    app.select_highlighted_workload();
+    assert!(asked(&app));
+}
+
+#[tokio::test]
+async fn only_enrolled_pods_are_in_the_mesh() {
+    let app = ambient_app();
+    let mut w = app.workloads[0].clone();
+    for (redirection, expected) in [
+        (Redirection::Enabled, true),
+        (Redirection::Pending, true),
+        (Redirection::No, false),
+    ] {
+        w.enrolment.redirection = redirection;
+        assert_eq!(app.as_peer(&w).in_mesh, expected);
+        assert_eq!(app.is_ambient(&w), expected);
+    }
+    w.has_sidecar = true;
+    assert!(app.as_peer(&w).in_mesh && !app.is_ambient(&w));
+}
+
+fn attached(kind: &str, name: &str, rules: Value) -> Value {
+    json!({"targetRefs": [{"kind": kind, "name": name}], "rules": rules})
+}
+
+fn default_policy(name: &str, spec: Value) -> AuthzPolicy {
+    AuthzPolicy::from_manifest(
+        &json!({"metadata": {"namespace": "default", "name": name}, "spec": spec}),
+    )
+}
+
+/// reviews-v1 in ambient mode, behind a waypoint, open on Access.
+fn ambient_app_on_access() -> App {
+    let mut app = ambient_app();
+    app.detail_tab = ACCESS_TAB;
+    let get = json!([{"operation": {"methods": ["GET"]}}]);
+    let productpage =
+        json!([{"source": {"principals": ["cluster.local/ns/default/sa/bookinfo-productpage"]}}]);
+    app.authz = Loaded::ready(
+        "default",
+        (
+            vec![
+                default_policy(
+                    "reviews-viewer",
+                    attached(
+                        "Service",
+                        "reviews",
+                        json!([{"from": productpage, "to": get}]),
+                    ),
+                ),
+                default_policy(
+                    "no-legacy",
+                    json!({"action": "DENY", "rules": [{"from": [{"source": {"namespaces": ["legacy"]}}]}]}),
+                ),
+                default_policy("old-viewer", json!({"rules": [{"to": get}]})),
+            ],
+            None,
+        ),
+    );
+    app.ambient = Loaded::ready(
+        "default/reviews-v1-598b896c9d-7hj4k",
+        AmbientEvidence {
+            ztunnel_version: Some("1.29.2".into()),
+            namespace_labels: [("istio.io/use-waypoint".to_string(), "waypoint".to_string())]
+                .into(),
+            services: vec![(("default".into(), "reviews".into()), Default::default())],
+            gateways: vec![WaypointGateway::from_manifest(&json!({
+            "metadata": {"namespace": "default", "name": "waypoint"},
+            "status": {"addresses": [{"value": "10.0.0.1"}]}}))],
+            ..Default::default()
+        },
+    );
+    app
+}
+
+#[rstest]
+#[tokio::test]
+async fn ambient_access_has_a_section_for_each_way_in(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = ambient_app_on_access();
+    // ztunnel lets the waypoint in.
+    let waypoint = json!([{"source": {"principals": ["cluster.local/ns/default/sa/waypoint"]}}]);
+    let policies = &mut app.authz.value_mut().unwrap().0;
+    policies.push(default_policy(
+        "waypoint",
+        json!({"rules": [{"from": waypoint}]}),
+    ));
+    // Whatever the size, the cursor brings each row into sight.
+    let mut seen = String::new();
+    for _ in 0..6 {
+        seen += &draw(&mut app, w, h);
+        press(&mut app, "↓");
+    }
+    assert_eq!(app.access_cursor, 5);
+    row(&seen, "ztunnel 1.29.2 enforces L4");
+    row(&seen, "Through waypoint default/waypoint");
+    row(&seen, "Straight to the pod, by ztunnel");
+    assert!(row(&seen, "✓ default/bookinfo-productpage").contains("GET"));
+    row(&seen, "✗ namespace legacy");
+    row(&seen, "○ anyone");
+    let screen = draw(&mut app, 180, 50);
+    row(
+        &screen,
+        "Through waypoint default/waypoint, to Service reviews",
+    );
+    let line = |text: &str| screen.lines().position(|l| l.contains(text)).unwrap();
+    assert!(line("✓ default/bookinfo-productpage") < line("Straight to the pod"));
+    assert!(line("Straight to the pod") < line("✗ namespace legacy"));
+    // Each row has a box of its own.
+    let mut at = |cursor: usize| {
+        app.access_cursor = cursor;
+        copied(&mut app).1
+    };
+    row(&at(0), "policy   AP/default/reviews-viewer rule 1");
+    row(
+        &at(0),
+        "way      through waypoint default/waypoint, to Service reviews",
+    );
+    row(&at(1), "refused: no ALLOW rule matches");
+    row(&at(2), "way      straight to the pod, by ztunnel");
+    row(&at(2), "policy   AP/default/no-legacy rule 1");
+}
+
+#[tokio::test]
+async fn ambient_access_explains_what_ztunnel_does_with_a_rule() {
+    let mut app = ambient_app_on_access();
+    app.access_cursor = 3;
+    row(
+        &copied(&mut app).1,
+        "ztunnel does not read HTTP (methods): this ALLOW is dropped, and what it lists is refused",
+    );
+    let deny =
+        |operation: Value| json!({"action": "DENY", "rules": [{"to": [{"operation": operation}]}]});
+    let mut with = |version: Option<&str>, operation: Value| {
+        app.authz = Loaded::ready(
+            "default",
+            (vec![default_policy("deny", deny(operation))], None),
+        );
+        app.ambient.value_mut().unwrap().ztunnel_version = version.map(String::from);
+        app.access_cursor = 1;
+        (draw(&mut app, 180, 50), copied(&mut app).1)
+    };
+    let http = json!({"methods": ["GET"]});
+    let (screen, text) = with(Some("1.29.2"), http.clone());
+    row(&screen, "○ anyone");
+    row(
+        &text,
+        "ztunnel does not read HTTP (methods): this DENY has no effect",
+    );
+    let wider = "refuses more than it says: ztunnel does not read HTTP (methods)";
+    row(&with(Some("1.31.6"), http.clone()).1, wider);
+    row(
+        &with(Some("1.29.2"), json!({"methods": ["GET"], "ports": ["80"]})).1,
+        wider,
+    );
+    let (screen, text) = with(None, http);
+    row(&screen, "? anyone");
+    row(
+        &text,
+        "depends on the version of ztunnel, which is not known: no effect, or refuses all it covers",
+    );
+}
+
+#[tokio::test]
+async fn ambient_access_warns() {
+    const REFUSED: &str = "▲ ztunnel refuses the waypoint: nothing below gets through";
+    const BYPASS: &str = "▲ the waypoint can be bypassed";
+    let mut app = ambient_app_on_access();
+    // Its only ALLOW is dropped, so not even the waypoint gets in.
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, REFUSED);
+    assert!(!screen.contains(BYPASS), "{screen}");
+    // What the waypoint allows does not get through either.
+    row(&screen, "✗ default/bookinfo-productpage");
+    row(
+        &copied(&mut app).1,
+        "allowed by the waypoint, and then refused by ztunnel",
+    );
+    app.authz.value_mut().unwrap().0.truncate(2);
+    let screen = draw(&mut app, 180, 50);
+    assert!(!screen.contains(REFUSED), "{screen}");
+    row(&screen, BYPASS);
+
+    let ev = app.ambient.value_mut().unwrap();
+    ev.missing = vec!["Services in default: not allowed".into()];
+    row(
+        &draw(&mut app, 180, 50),
+        "▲ incomplete result: unable to read Services in default: not allowed",
+    );
+    app.authz.value_mut().unwrap().0.push(default_policy(
+        "ext",
+        json!({"action": "CUSTOM", "rules": [{}]}),
+    ));
+    row(
+        &draw(&mut app, 180, 50),
+        "AP/default/ext has no effect: ztunnel does not support CUSTOM",
+    );
+    app.selected_workload.as_mut().unwrap().enrolment = enrolment(Redirection::Pending);
+    row(
+        &draw(&mut app, 180, 50),
+        "▲ the pod is not fully enrolled yet: this is what will be enforced",
+    );
+}
+
+#[tokio::test]
+async fn ambient_access_without_a_waypoint() {
+    let mut app = ambient_app_on_access();
+    app.ambient.value_mut().unwrap().namespace_labels.clear();
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "no waypoint: only L4 is enforced");
+    assert!(!screen.contains("Through waypoint"), "{screen}");
+    row(
+        &screen,
+        "AP/default/reviews-viewer has no effect: Service reviews has no waypoint in use",
+    );
+
+    let mut app = ambient_app_on_access();
+    app.ambient.value_mut().unwrap().gateways.clear();
+    row(
+        &draw(&mut app, 180, 50),
+        "▲ waypoint default/waypoint is not in use: it does not exist",
+    );
+    let ev = app.ambient.value_mut().unwrap();
+    ev.unread_gateways.insert("default".into());
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "unable to tell whether there is a waypoint");
+    assert!(!screen.contains("no waypoint:"), "{screen}");
+}
+
+#[tokio::test]
+async fn ambient_access_tells_what_the_pod_accepts() {
+    let mut app = ambient_app_on_access();
+    let permissive = "mTLS and plaintext are accepted: a caller outside the mesh has no identity";
+    row(&draw(&mut app, 180, 50), permissive);
+    let policy = |mode: &str| {
+        let pa = json!({"metadata": {"namespace": "default", "name": "pa"}, "spec": {"mtls": {"mode": mode}}});
+        Loaded::ready("default", (vec![pa], None))
+    };
+    app.peer_auth = policy("STRICT");
+    row(
+        &draw(&mut app, 180, 50),
+        "only mTLS is accepted (PA/default/pa): callers outside the mesh are refused",
+    );
+    // HBONE carries an identity anyway.
+    app.peer_auth = policy("DISABLE");
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "a caller outside the mesh has no identity");
+    assert!(!screen.contains("match nobody"), "{screen}");
+}
+
+#[tokio::test]
+async fn ambient_access_opens_and_filters() {
+    let mut app = ambient_app_on_access();
+    app.access_cursor = 0;
+    press(&mut app, "\n");
+    row(&draw(&mut app, 180, 50), "AP reviews-viewer");
+    press(&mut app, "\x1b");
+    // Also one of the namespace of the waypoint.
+    let mut infra = default_policy("infra", attached("Gateway", "waypoint", json!([{}])));
+    infra.namespace = "infra".into();
+    let ev = app.ambient.value_mut().unwrap();
+    ev.gateways[0].id.0 = "infra".into();
+    ev.gateways[0].from = crate::mesh::ambient::From::All;
+    ev.namespace_labels
+        .insert("istio.io/use-waypoint-namespace".into(), "infra".into());
+    ev.waypoint_policies = vec![infra];
+    app.filters.access = "infra".into();
+    app.access_cursor = 0;
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "Through waypoint infra/waypoint");
+    assert!(!screen.contains("Straight to the pod"), "{screen}");
+    press(&mut app, "\n");
+    row(&draw(&mut app, 180, 50), "AP infra");
+    press(&mut app, "\x1b");
+    app.filters.access = "nothing like it".into();
+    row(&draw(&mut app, 180, 50), "no rule matches the filter");
+    // And with nothing to copy, nothing breaks.
+    press(&mut app, "y↓\n");
+}
+
+#[tokio::test]
+async fn pods_whose_policies_are_not_enforced_or_not_covered() {
+    let mut app = ambient_app_on_access();
+    app.selected_workload.as_mut().unwrap().enrolment = enrolment(Redirection::No);
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "○ NOT ENFORCED");
+    row(&screen, "not enrolled in ambient");
+    let w = app.selected_workload.as_mut().unwrap();
+    w.has_sidecar = true;
+    w.labels.insert(
+        "gateway.istio.io/managed".into(),
+        "istio.io-mesh-controller".into(),
+    );
+    row(&draw(&mut app, 180, 50), "it serves nothing: no Service");
+}
+
+#[tokio::test]
+async fn ambient_access_is_loading_until_the_evidence_lands() {
+    let mut app = ambient_app_on_access();
+    app.ambient = Loaded::default();
+    app.fetch_what_shows();
+    assert_eq!(app.ambient.state(), &State::Loading);
+    row(
+        &draw(&mut app, 180, 50),
+        "reading what ztunnel and the waypoint enforce",
+    );
+}
+
+#[tokio::test]
+async fn a_deny_without_effect_is_no_caveat() {
+    let mut app = ambient_app_on_access();
+    app.authz = Loaded::ready(
+        "default",
+        (
+            vec![
+                default_policy(
+                    "deny",
+                    json!({"action": "DENY", "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]}),
+                ),
+                default_policy(
+                    "allow",
+                    json!({"rules": [{"from": [{"source": {"namespaces": ["a"]}}]}]}),
+                ),
+            ],
+            None,
+        ),
+    );
+    // After the one row of the waypoint, and the DENY.
+    app.access_cursor = 2;
+    let (_, text) = copied(&mut app);
+    row(&text, "namespace a");
+    assert!(!text.contains("unless"), "{text}");
+    app.ambient.value_mut().unwrap().ztunnel_version = None;
+    row(
+        &copied(&mut app).1,
+        "allowed, unless one of the DENY rules above matches",
+    );
+}
+
+/// The pod of cart-service in ambient mode, behind a waypoint, with one policy
+/// for it and one for ztunnel.
+fn simulated_ambient(
+    policy: Value,
+    through: Option<WorkloadInfo>,
+    labels: &[(&str, &str)],
+) -> SimulationEvidence {
+    let mut evidence = simulated(vec![policy], vec![], through);
+    let id = ("default".to_string(), "cart-service".to_string());
+    for pod in evidence.pods.get_mut(&id).unwrap().as_mut().unwrap() {
+        pod.has_sidecar = false;
+        pod.enrolment = enrolment(Redirection::Enabled);
+    }
+    let labels = labels.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    let ev = AmbientEvidence {
+        namespace_labels: [("istio.io/use-waypoint".to_string(), "waypoint".to_string())].into(),
+        services: vec![(id.clone(), labels.collect())],
+        gateways: vec![WaypointGateway::from_manifest(&json!({
+            "metadata": {"namespace": "default", "name": "waypoint"},
+            "status": {"addresses": [{"value": "10.0.0.1"}]}}))],
+        ..Default::default()
+    };
+    evidence.ambient = [(id, ev)].into();
+    evidence.ztunnels = [("node-1".to_string(), Some("1.29.4".to_string()))].into();
+    evidence
+}
+
+#[tokio::test]
+async fn simulation_to_an_ambient_pod_follows_ztunnel() {
+    let mut app = app_with_canary();
+    press(&mut app, ":simulate\n");
+    let typed = app.prompt.as_ref().unwrap().text.len();
+    press(&mut app, &"\x08".repeat(typed));
+    press(&mut app, "GET cart-service/x\n");
+    let mut answer = |policy: Value| {
+        let id = app.request_id();
+        let evidence = simulated_ambient(policy, None, &[]);
+        app.apply(AppEvent::Simulated { id, evidence });
+        draw(&mut app, 180, 50)
+    };
+    // A sidecar would let it in; ztunnel drops the rule, and nobody gets in.
+    let get = authorization(json!([{"to": [{"operation": {"methods": ["GET"]}}]}]));
+    let screen = answer(get);
+    row(
+        &screen,
+        "The connection is refused by the ztunnel of cart-service",
+    );
+    row(
+        &screen,
+        "✗ denied    no ALLOW rule matches this request  by ztunnel",
+    );
+    row(
+        &screen,
+        "waypoint default/waypoint is not on the way of this caller",
+    );
+    // One of the waypoint is of no use against a sidecar.
+    let attached = json!({"metadata": {"namespace": "default", "name": "relay"},
+        "spec": attached("Service", "cart-service", json!([]))});
+    row(&answer(attached), "The request reaches cart-service");
+}
+
+#[rstest]
+#[case(&[], "The request reaches cart-service")]
+#[case(&[("istio.io/ingress-use-waypoint", "true")], "403: cart-service :80 denies the request.")]
+#[tokio::test]
+async fn an_ingress_gateway_skips_the_waypoint_unless_told(
+    #[case] labels: &[(&str, &str)],
+    #[case] expected: &str,
+) {
+    let mut app = app_with_canary();
+    app.show_inbound = true;
+    press(&mut app, ":simulate\n");
+    press(
+        &mut app,
+        &format!("{}\n", "\x08".repeat(" X-Store-Canary=true".len())),
+    );
+    let id = app.request_id();
+    let nobody = json!({"metadata": {"namespace": "default", "name": "relay"},
+        "spec": attached("Service", "cart-service", json!([]))});
+    let evidence = simulated_ambient(nobody, Some(ingress()), labels);
+    app.apply(AppEvent::Simulated { id, evidence });
+    row(&draw(&mut app, 180, 50), expected);
+}
+
+/// A DENY for a port, attached to a Service.
+fn closed_port(service: &str, port: &str) -> Value {
+    let mut spec = attached(
+        "Service",
+        service,
+        json!([{"to": [{"operation": {"ports": [port]}}]}]),
+    );
+    spec["action"] = json!("DENY");
+    json!({"metadata": {"namespace": "default", "name": "closed"}, "spec": spec})
+}
+
+/// The waypoint gets the request on the port of the Service, and ztunnel on the
+/// one of the pod.
+#[rstest]
+#[case("80", "403: cart-service :80 denies the request.")]
+#[case("8080", "The request reaches cart-service")]
+#[tokio::test]
+async fn policies_of_a_waypoint_are_about_the_port_of_the_service(
+    #[case] port: &str,
+    #[case] expected: &str,
+) {
+    let mut app = app_with_canary();
+    app.show_inbound = true;
+    for e in &mut app.envoy.as_mut().unwrap().endpoints {
+        e.port = 8080;
+    }
+    press(&mut app, ":simulate\n");
+    press(
+        &mut app,
+        &format!("{}\n", "\x08".repeat(" X-Store-Canary=true".len())),
+    );
+    let id = app.request_id();
+    let evidence = simulated_ambient(
+        closed_port("cart-service", port),
+        Some(ingress()),
+        &[("istio.io/ingress-use-waypoint", "true")],
+    );
+    app.apply(AppEvent::Simulated { id, evidence });
+    row(&draw(&mut app, 180, 50), expected);
+}
+
+/// reviews-v1 in ambient mode, with what its ztunnel says.
+fn ambient_app_with_ztunnel() -> App {
+    let mut app = ambient_app();
+    let w = app.selected_workload.clone().unwrap();
+    let dump = json!({
+        "version": {"istioVersion": "1.29.4"},
+        "workloads": [
+            {"uid": "a", "name": w.name, "namespace": "default", "protocol": "HBONE",
+             "status": "Healthy", "workloadIps": ["10.0.0.1"], "authorizationPolicies": ["default/only-get"],
+             "services": ["default/reviews.default.svc.cluster.local"]},
+            {"uid": "b", "name": "legacy-0", "namespace": "old", "protocol": "TCP",
+             "status": "Unhealthy", "workloadIps": ["10.0.0.2"]}],
+        "policies": [{"name": "only-get", "namespace": "default", "action": "Allow",
+            "scope": "WorkloadSelector", "rules": []}],
+        "services": [
+            {"name": "reviews", "namespace": "default", "ports": {"9080": 9080},
+             "hostname": "reviews.default.svc.cluster.local",
+             "waypoint": {"destination": "default/waypoint.default.svc.cluster.local"},
+             "endpoints": {"a": {"status": "Healthy", "workloadUid": "a"}}},
+            {"name": "legacy", "namespace": "old", "ports": {"80": 8080},
+             "hostname": "legacy.old.svc.cluster.local",
+             "endpoints": {"b": {"status": "Unhealthy", "workloadUid": "b"}}}],
+    });
+    let id = (w.namespace.as_str(), w.name.as_str());
+    let view = crate::mesh::ztunnel::View::new(&dump, "node-1", id, &w.service_account);
+    app.ztunnel = Loaded::ready(&format!("default/{}", w.name), view);
+    app.peer_auth = Loaded::ready("default", (vec![], None));
+    app
+}
+
+#[rstest]
+#[tokio::test]
+async fn tabs_of_an_ambient_pod_come_from_ztunnel(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = ambient_app_with_ztunnel();
+    app.detail_tab = 0;
+    let screen = draw(&mut app, w, h);
+    row(&screen, "ztunnel does not route HTTP");
+    assert!(row(&screen, "waypoint default/waypoint").contains("reviews"));
+    app.detail_tab = 1;
+    let screen = draw(&mut app, w, h);
+    assert!(row(&screen, "legacy.old").contains("0/1"));
+    app.detail_tab = 2;
+    let screen = draw(&mut app, w, h);
+    assert!(row(&screen, "10.0.0.2").contains("TCP"));
+    row(&screen, "✗ UNHEALTHY");
+    app.detail_tab = XDS_TAB;
+    let screen = draw(&mut app, w, h);
+    assert!(row(&screen, "AP/default/only-get").contains("▲ no rule"));
+    row(&screen, "HBONE: others call it with mTLS");
+    assert_eq!(copied(&mut app).0, "report of ztunnel");
+    app.detail_tab = MTLS_TAB;
+    let screen = draw(&mut app, w, h);
+    row(&screen, "✗ ztunnel has no certificate");
+    row(&screen, "1 of 2 services are called by HBONE");
+    row(&screen, "legacy.old  plaintext to 1 of 1 pods");
+}
+
+#[rstest]
+#[tokio::test]
+async fn logs_of_an_ambient_pod_are_its_connections(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = ambient_app_with_ztunnel();
+    app.detail_tab = LOGS_TAB;
+    let pod = app.selected_workload.as_ref().unwrap().name.clone();
+    let line = format!(
+        "2026-12-29T12:31:04.6Z\terror\taccess\tconnection complete\tsrc.addr=10.0.0.3:39040 \
+         src.workload=\"curl-1\" src.namespace=\"old\" src.identity=\"spiffe://c/ns/old/sa/curl\" \
+         dst.addr=10.0.0.1:15008 dst.hbone_addr=10.0.0.1:9080 dst.workload=\"{pod}\" \
+         dst.namespace=\"default\" direction=\"inbound\" bytes_sent=0 bytes_recv=0 duration=\"0ms\" \
+         error=\"connection closed due to policy rejection: allow policies exist, but none allowed\""
+    );
+    app.logs = Loaded::ready(&format!("default/{pod}"), line);
+    let screen = draw(&mut app, w, h);
+    let shown = row(&screen, "← old/curl-1");
+    assert!(
+        shown.contains("12:31:04") && shown.contains(":9080 mTLS"),
+        "{shown}"
+    );
+    press(&mut app, "\n");
+    let screen = draw(&mut app, w, h);
+    row(&screen, "an ALLOW policy covers the pod");
+    row(&screen, "spiffe://c/ns/old/sa/curl");
+    app.request = None;
+    app.logs = Loaded::ready(&format!("default/{pod}"), String::new());
+    row(
+        &draw(&mut app, w, h),
+        "connections are logged when they end",
+    );
+}
+
+#[tokio::test]
+async fn ambient_mode_has_no_mode_without_mtls() {
+    let mut app = ambient_app_with_ztunnel();
+    app.detail_tab = MTLS_TAB;
+    let pa = json!({"metadata": {"namespace": "default", "name": "off"}, "spec": {"mtls": {"mode": "DISABLE"}}});
+    app.peer_auth = Loaded::ready("default", (vec![pa], None));
+    row(
+        &draw(&mut app, 180, 50),
+        "not supported in ambient mode, and ignored",
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn access_of_a_waypoint_is_by_what_it_serves(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = ambient_app();
+    let pod = app.selected_workload.as_mut().unwrap();
+    pod.labels = [
+        ("gateway.istio.io/managed", "istio.io-mesh-controller"),
+        ("gateway.networking.k8s.io/gateway-name", "waypoint"),
+        ("istio.io/dataplane-mode", "none"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .into();
+    let key = format!("default/{}", pod.name);
+    let served = |kind, name: &str| crate::mesh::ambient::Served {
+        kind,
+        id: ("default".into(), name.into()),
+    };
+    let ev = crate::mesh::ambient::Evidence {
+        served: vec![
+            served("Service", "reviews"),
+            served("ServiceEntry", "outside"),
+        ],
+        ..Default::default()
+    };
+    app.ambient = Loaded::ready(&key, ev);
+    app.peer_auth = Loaded::ready("default", (vec![], None));
+    let policy = AuthzPolicy::from_manifest(&json!({
+        "metadata": {"namespace": "default", "name": "partners"},
+        "spec": {"action": "DENY", "targetRefs": [{"kind": "ServiceEntry", "name": "outside"}],
+            "rules": [{"from": [{"source": {"namespaces": ["guest"]}}]}]}}));
+    app.authz = Loaded::ready("default", (vec![policy], None));
+    app.detail_tab = ACCESS_TAB;
+    let screen = draw(&mut app, w, h);
+    row(&screen, "To ServiceEntry outside");
+    assert!(row(&screen, "guest").contains('✗'), "{screen}");
+}
+
+/// reviews in ambient mode calls a service, with or without a waypoint.
+fn ambient_simulation(waypoint: bool, url: &str) -> App {
+    let mut app = ambient_app_with_ztunnel();
+    let view = app.ztunnel.value_mut().unwrap();
+    let service = &mut view.services[0];
+    service.hostname = "reviews.default.svc.cluster.local".into();
+    if !waypoint {
+        service.waypoint = None;
+    }
+    let name = "inbound-vip|9080|http|reviews.default.svc.cluster.local";
+    let routes =
+        json!([{"name": "default.split.0", "match": {"prefix": "/"}, "route": {"cluster": name}}]);
+    let dump = json!({"configs": [
+        {"static_route_configs": [{"route_config": {"name": name, "virtual_hosts": [
+            {"name": "inbound|http|9080", "domains": ["*"], "routes": routes}]}}]},
+        {"dynamic_endpoint_configs": [{"endpoint_config": {"cluster_name": name, "endpoints": [{"lb_endpoints": [
+            {"health_status": "HEALTHY", "endpoint": {"address": {"envoy_internal_address": {
+                "server_listener_name": "connect_originate", "endpoint_id": "10.0.0.1:9080"}}}}]}]}}]}]});
+    let pod = ("default".to_string(), "waypoint-1".to_string());
+    app.waypoint = Loaded::ready("default/waypoint", (pod, envoy::EnvoyView::new(&dump)));
+    press(
+        &mut app,
+        &format!(":simulate\n{}{url}\n", "\x08".repeat(90)),
+    );
+    app
+}
+
+#[rstest]
+#[tokio::test]
+async fn simulation_from_an_ambient_pod_shows_each_hop(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let id = ("default".to_string(), "reviews".to_string());
+    let evidence = |app: &App, policy: Value| {
+        let mut pod = app.selected_workload.clone().unwrap();
+        pod.ip = "10.0.0.1".into();
+        SimulationEvidence {
+            pods: [(id.clone(), Ok(vec![pod]))].into(),
+            policies: [(
+                "default".into(),
+                Ok((vec![AuthzPolicy::from_manifest(&policy)], None)),
+            )]
+            .into(),
+            peer_auth: [("default".into(), (vec![], None))].into(),
+            ztunnels: [("node-1".into(), Some("1.29.4".into()))].into(),
+            ..Default::default()
+        }
+    };
+    let deny = |attached: bool| {
+        let mut spec = json!({"action": "DENY", "rules": [{"from": [{"source": {"namespaces": ["default"]}}]}]});
+        if attached {
+            spec["targetRefs"] = json!([{"kind": "Service", "name": "reviews"}]);
+        }
+        json!({"metadata": {"namespace": "default", "name": "no"}, "spec": spec})
+    };
+    // Stopped by the waypoint, and then by the ztunnel of the pod.
+    let mut app = ambient_simulation(true, "GET reviews:9080/x");
+    let found = evidence(&app, deny(true));
+    app.apply(AppEvent::Simulated {
+        id: app.request_id(),
+        evidence: found,
+    });
+    let screen = draw(&mut app, w, h);
+    row(&screen, "403: reviews :9080 denies the request.");
+    row(&screen, "✗ waypoint  default/waypoint: refuses");
+    let found = evidence(&app, deny(false));
+    app.apply(AppEvent::Simulated {
+        id: app.request_id(),
+        evidence: found,
+    });
+    let screen = draw(&mut app, w, h);
+    row(&screen, "The connection is refused by");
+    row(&screen, "✓ waypoint  default/waypoint: lets it");
+    row(&screen, "✗ ztunnel   of the destination: refus");
+
+    // The pod listens on another port than the Service.
+    for (port, expected) in [
+        ("9080", "403: reviews :9080 denies the request."),
+        ("8080", "The request reaches reviews :9080."),
+    ] {
+        let mut app = ambient_simulation(true, "GET reviews:9080/x");
+        let route = app.simulation.as_mut().unwrap().route.as_mut().unwrap();
+        for e in &mut route.ambient.as_mut().unwrap().endpoints {
+            e.port = 8080;
+        }
+        let found = evidence(&app, closed_port("reviews", port));
+        app.apply(AppEvent::Simulated {
+            id: app.request_id(),
+            evidence: found,
+        });
+        row(&draw(&mut app, w, h), expected);
+    }
+
+    let mut app = ambient_simulation(false, "GET reviews:9080/x");
+    let found = evidence(&app, deny(true));
+    app.apply(AppEvent::Simulated {
+        id: app.request_id(),
+        evidence: found,
+    });
+    let screen = draw(&mut app, w, h);
+    row(&screen, "The request reaches reviews :9080.");
+    row(&screen, "✓ ztunnel   of this node");
+
+    let mut app = ambient_simulation(true, "GET nowhere.example.com/x");
+    row(
+        &draw(&mut app, w, h),
+        "ztunnel does not know nowhere.example.com",
+    );
+}
+
+#[tokio::test]
+async fn simulation_from_an_ambient_pod_waits_for_ztunnel_and_not_for_envoy() {
+    let mut app = ambient_simulation(true, "GET reviews:9080/x");
+    app.envoy_err = Some("no Envoy: this pod is in ambient mode".into());
+    app.simulation.as_mut().unwrap().route = None;
+    app.waypoint = Loaded::default();
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "reading its ztunnel, and the waypoint");
+    assert!(!screen.contains("Envoy configuration"), "{screen}");
+    app.waypoint = Loaded::with("default/waypoint", State::Failed("no pod is ready".into()));
+    row(&draw(&mut app, 180, 50), "✗ no pod is ready");
+}
+
+#[tokio::test]
+async fn simulation_tells_a_waypoint_it_cannot_name() {
+    let mut app = ambient_simulation(true, "GET reviews:9080/x");
+    app.ztunnel.value_mut().unwrap().services[0].waypoint = Some("10.96.160.35".into());
+    press(&mut app, "\x1b");
+    press(
+        &mut app,
+        &format!(":simulate\n{}GET reviews:9080/x\n", "\x08".repeat(90)),
+    );
+    assert!(app.simulation.as_ref().unwrap().route.is_none());
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "✗ its waypoint is 10.96.160.35");
+}
+
+#[tokio::test]
+async fn simulation_takes_the_closest_wildcard() {
+    let mut app = ambient_simulation(false, "GET reviews:9080/x");
+    let view = app.ztunnel.value_mut().unwrap();
+    let like = view.services[0].clone();
+    let service = |name: &str, hostname: &str| crate::mesh::ztunnel::Service {
+        name: name.into(),
+        hostname: hostname.into(),
+        ..like.clone()
+    };
+    view.services = vec![
+        service("a", "*.example.com"),
+        service("b", "*.api.example.com"),
+        service("c", "*.com"),
+        service("d", "exact.api.example.com"),
+        service("e", "*.api.example.com"),
+    ];
+    for (host, expected) in [("v1.api.example.com", "b"), ("exact.api.example.com", "d")] {
+        press(
+            &mut app,
+            &format!(":simulate\n{}GET {host}:9080/x\n", "\x08".repeat(90)),
+        );
+        let route = app.simulation.as_ref().unwrap().route.as_ref().unwrap();
+        let called = route.ambient.as_ref().unwrap().service.as_ref().unwrap();
+        assert_eq!(called.1, expected);
+    }
+}
+
+#[tokio::test]
+async fn migration_does_not_take_gateways_for_sidecars() {
+    let mut app = app();
+    app.resources_ns = Some("default".into());
+    app.resources_loaded = true;
+    app.resources.clear();
+    app.workloads.truncate(1);
+    app.workloads[0].is_gateway = true;
+    press(&mut app, ":migrate\n");
+    assert_eq!(app.analysis.findings.as_deref(), Some(&[][..]));
+    // It keeps what is about it.
+    let labels = json!(app.workloads[0].labels);
+    app.resources = vec![IstioResource::from_manifest(json!({
+        "apiVersion": "security.istio.io/v1", "kind": "RequestAuthentication",
+        "metadata": {"namespace": "default", "name": "jwt"},
+        "spec": {"selector": {"matchLabels": labels}}}))];
+    app.fetch_what_shows();
+    assert_eq!(app.analysis.findings.as_deref(), Some(&[][..]));
+    // A waypoint takes only what is attached to it.
+    let managed = "gateway.istio.io/managed".to_string();
+    app.workloads[0]
+        .labels
+        .insert(managed, "istio.io-mesh-controller".into());
+    app.fetch_what_shows();
+    assert_eq!(app.analysis.findings.as_ref().unwrap().len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn migration_to_ambient_tells_what_to_change(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = app();
+    app.resources_ns = Some("default".into());
+    app.resources_loaded = false;
+    press(&mut app, ":migrate\n");
+    row(&draw(&mut app, w, h), "reading the resources");
+    app.resources_loaded = true;
+    app.fetch_what_shows();
+    let screen = draw(&mut app, w, h);
+    row(&screen, "To ambient mode");
+    row(&screen, "WAYPOINT");
+    // Nothing to do with the messages of istioctl.
+    assert!(!screen.contains("IST0"));
+    press(&mut app, "/VirtualService");
+    press(&mut app, "\n");
+    row(&draw(&mut app, w, h), "VS reviews");
+    press(&mut app, "\n");
+    assert!(app.selected_resource.is_some() && !app.analysis.open);
+    press(&mut app, "\x1b");
+    assert!(app.analysis.open && app.analysis.migration);
+}
+
+#[rstest]
+#[tokio::test]
+async fn istiod_view_tells_the_nodes_of_ambient_mode(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    use crate::mesh::nodes::{NodeAgents, Nodes};
+    let mut app = app();
+    press(&mut app, ":istiod\n");
+    app.namespaces[0].ambient = true;
+    row(
+        &draw(&mut app, w, h),
+        "reading ztunnel and istio-cni on each",
+    );
+    // They come on their own, whether or not istiod answered.
+    app.apply(AppEvent::Nodes(Some(Nodes {
+        nodes: vec![NodeAgents {
+            node: "node-1".into(),
+            ..Default::default()
+        }],
+        ..Nodes::default()
+    })));
+    for _ in 0..2 {
+        let screen = draw(&mut app, w, h);
+        row(&screen, "Ambient data plane");
+        row(&screen, "▲ node-1: no ztunnel runs here");
+        app.apply(AppEvent::ControlPlane(Ok(Reading {
+            at: 0,
+            replicas: vec![],
+        })));
+    }
 }

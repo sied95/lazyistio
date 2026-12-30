@@ -14,6 +14,7 @@
 //! - CUSTOM policies delegate to an external service, so their outcome is
 //!   unknown; AUDIT never affects the decision.
 
+use crate::mesh::ambient::TRUST_DOMAIN;
 use crate::mesh::describe::{conditions, inline, objects, when_text};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ pub struct AuthzPolicy {
     pub namespace: String,
     pub name: String,
     pub spec: Map<String, Value>,
+    /// Only logs what it would do.
+    pub dry_run: bool,
 }
 
 impl AuthzPolicy {
@@ -32,6 +35,8 @@ impl AuthzPolicy {
             namespace: meta("namespace"),
             name: meta("name"),
             spec: manifest["spec"].as_object().cloned().unwrap_or_default(),
+            dry_run: manifest["metadata"]["annotations"]["istio.io/dry-run"].as_str()
+                == Some("true"),
         }
     }
 
@@ -40,6 +45,12 @@ impl AuthzPolicy {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("ALLOW")
+    }
+
+    /// Whether Envoy only logs what it would do. A CUSTOM one asks its external
+    /// authorizer even in a dry run.
+    pub(super) fn only_logs(&self) -> bool {
+        self.action() == "AUDIT" || (self.dry_run && self.action() != "CUSTOM")
     }
 
     /// Attached to a gateway or waypoint.
@@ -73,6 +84,8 @@ pub struct Peer {
     /// Has a sidecar or runs in ambient mode. Outside the mesh a source has no
     /// identity and a target enforces nothing.
     pub in_mesh: bool,
+    /// Of its identity, when known.
+    pub trust_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,27 +119,39 @@ pub struct Access {
 
 /// Can `source` call `target`? Assumes mTLS between meshed peers and a single
 /// trust domain. `root` is the namespace whose policies apply everywhere.
+#[cfg(test)]
 pub fn access(policies: &[AuthzPolicy], source: &Peer, target: &Peer, root: &str) -> Access {
+    if !target.in_mesh {
+        return Access {
+            verdict: Verdict::NotEnforced,
+            allows: Vec::new(),
+            denies: Vec::new(),
+            policies: Vec::new(),
+        };
+    }
+    let covering: Vec<_> = policies.iter().filter(|p| p.covers(target, root)).collect();
+    access_by(&covering, source)
+}
+
+/// The same, by policies known to apply to the target.
+pub(super) fn access_by(policies: &[&AuthzPolicy], source: &Peer) -> Access {
     let mut out = Access {
         verdict: Verdict::NotEnforced,
         allows: Vec::new(),
         denies: Vec::new(),
         policies: Vec::new(),
     };
-    if !target.in_mesh {
-        return out;
-    }
     let (mut has_allow, mut has_custom) = (false, false);
-    for p in policies.iter().filter(|p| p.covers(target, root)) {
+    for p in policies {
         let id = format!("{}/{}", p.namespace, p.name);
         out.policies.push((p.action().to_string(), id.clone()));
         let list = match p.action() {
+            _ if p.only_logs() => continue,
             "ALLOW" => {
                 has_allow = true;
                 &mut out.allows
             }
             "DENY" => &mut out.denies,
-            "AUDIT" => continue,
             _ => {
                 has_custom = true;
                 continue;
@@ -219,6 +244,18 @@ fn match_source(fields: &Map<String, Value>, source: &Peer, policy_ns: &str) -> 
             "notNamespaces" => !any(value, &namespace),
             "serviceAccounts" => any(value, &account),
             "notServiceAccounts" => !any(value, &account),
+            "trustDomains" | "notTrustDomains" => {
+                let domain = source.trust_domain.as_deref();
+                let hit = any(value, &|p| domain.is_some_and(|d| string_match(p, d)));
+                // One that does not match can still be an alias of one that does.
+                if source.in_mesh && !hit {
+                    rest.push(format!("{key} {}", inline(value)));
+                }
+                match key.as_str() {
+                    "trustDomains" => source.in_mesh,
+                    _ => !hit,
+                }
+            }
             _ => {
                 rest.push(format!("{key} {}", inline(value)));
                 true
@@ -313,23 +350,55 @@ pub fn decide(
     if !target.in_mesh {
         return Decision::NotEnforced;
     }
+    let covering = policies
+        .iter()
+        .filter(|p| p.covers(target, root) && !p.only_logs());
+    decide_by(covering.map(Enforced::whole), source, call)
+}
+
+/// A policy known to apply to the target, with the rules in force and their
+/// place in it.
+pub(super) struct Enforced<'a> {
+    pub policy: &'a AuthzPolicy,
+    pub rules: Vec<(usize, &'a Map<String, Value>)>,
+}
+
+impl<'a> Enforced<'a> {
+    pub fn whole(policy: &'a AuthzPolicy) -> Self {
+        let rules = objects(policy.spec.get("rules"));
+        Self {
+            policy,
+            rules: rules
+                .into_iter()
+                .enumerate()
+                .map(|(i, rule)| (i + 1, rule))
+                .collect(),
+        }
+    }
+}
+
+pub(super) fn decide_by<'a>(
+    policies: impl Iterator<Item = Enforced<'a>>,
+    source: &Peer,
+    call: &Call,
+) -> Decision {
     let mut doubts = Vec::new();
     let mut has_allow = false;
     let (mut allowed, mut denied, mut maybe_allowed) = (None, None, Vec::new());
-    for p in policies.iter().filter(|p| p.covers(target, root)) {
+    for Enforced { policy: p, rules } in policies {
         let id = format!("{}/{}", p.namespace, p.name);
         has_allow |= p.action() == "ALLOW";
-        for (i, rule) in objects(p.spec.get("rules")).into_iter().enumerate() {
-            let at = (id.clone(), i + 1);
+        for (n, rule) in rules {
+            let at = (id.clone(), n);
             match (p.action(), rule_holds(rule, source, call, &p.namespace)) {
                 ("AUDIT", _) | (_, Holds::No) => {}
                 ("ALLOW", Holds::Yes) => allowed = allowed.or(Some(at)),
                 ("ALLOW", Holds::Maybe(why)) => {
-                    maybe_allowed.push(format!("{id} rule {} allows it only with {why}", i + 1));
+                    maybe_allowed.push(format!("{id} rule {n} allows it only with {why}"));
                 }
                 ("DENY", Holds::Yes) => denied = denied.or(Some(at)),
                 ("DENY", Holds::Maybe(why)) => {
-                    doubts.push(format!("{id} rule {} denies it with {why}", i + 1));
+                    doubts.push(format!("{id} rule {n} denies it with {why}"));
                 }
                 (_, _) => doubts.push(format!("the external authorizer of {id} decides")),
             }
@@ -374,7 +443,7 @@ fn rule_holds(rule: &Map<String, Value>, source: &Peer, call: &Call, policy_ns: 
     let to = some_of("to", "operation", &|f| operation_holds(f, call));
     let when = objects(rule.get("when"))
         .into_iter()
-        .map(|w| when_holds(w, call));
+        .map(|w| when_holds(w, source, call));
     Holds::all([from, to].into_iter().chain(when))
 }
 
@@ -438,11 +507,25 @@ fn operation_holds(fields: &Map<String, Value>, call: &Call) -> Holds {
     }))
 }
 
-fn when_holds(when: &Map<String, Value>, call: &Call) -> Holds {
+fn when_holds(when: &Map<String, Value>, source: &Peer, call: &Call) -> Holds {
     let key = when.get("key").and_then(Value::as_str).unwrap_or("");
     let lists = ["values", "notValues"]
         .into_iter()
         .filter_map(|k| Some((k, when.get(k)?)));
+    if key == TRUST_DOMAIN && !call.any_caller {
+        return Holds::all(lists.map(|(list, values)| {
+            let negative = list == "notValues";
+            if !source.in_mesh {
+                return Holds::when(negative);
+            }
+            let domain = source.trust_domain.as_deref();
+            // One that does not match can still be an alias of one that does.
+            match domain.is_some_and(|d| strings(values).any(|p| string_match(p, d))) {
+                true => Holds::when(!negative),
+                false => Holds::Maybe(when_text(when)),
+            }
+        }));
+    }
     let name = key
         .strip_prefix("request.headers[")
         .and_then(|k| k.strip_suffix(']'));
@@ -487,6 +570,7 @@ mod tests {
             service_account: sa.into(),
             labels: BTreeMap::from([("app".to_string(), app.to_string())]),
             in_mesh: true,
+            trust_domain: None,
         }
     }
 
@@ -494,6 +578,31 @@ mod tests {
         AuthzPolicy::from_manifest(&json!({
             "metadata": {"namespace": ns, "name": "p"}, "spec": spec,
         }))
+    }
+
+    #[test]
+    fn a_dry_run_decides_nothing() {
+        for action in ["DENY", "ALLOW"] {
+            let mut dry = policy("default", json!({"action": action, "rules": [{}]}));
+            if action == "ALLOW" {
+                // Enforced, it would leave everyone out.
+                dry.spec.remove("rules");
+            }
+            assert!(matches!(decision(&[dry.clone()], &[]), Decision::Denied(_)));
+            dry.dry_run = true;
+            assert_eq!(decision(&[dry.clone()], &[]), Decision::Allowed(None));
+            let (a, b) = (peer("default", "a", "a"), peer("default", "b", "b"));
+            let found = access(&[dry], &a, &b, "istio-system");
+            assert_eq!(found.verdict, Verdict::Allowed);
+        }
+    }
+
+    /// Envoy asks the external authorizer all the same.
+    #[test]
+    fn a_dry_run_of_custom_still_asks() {
+        let mut custom = policy("default", json!({"action": "CUSTOM", "rules": [{}]}));
+        custom.dry_run = true;
+        assert!(matches!(decision(&[custom], &[]), Decision::Depends(_)));
     }
 
     /// `GET /ratings/1` from productpage to port 9080 of ratings.
@@ -788,5 +897,30 @@ mod tests {
             json!({"rules": [{"to": [{"operation": {"methods": ["POST"]}}]}]}),
         );
         assert_eq!(decide(post), Decision::Denied(None));
+    }
+
+    /// One that does not match can still be an alias of one that does.
+    #[rstest]
+    #[case(json!({"trustDomains": ["cluster.local"]}), Some("cluster.local"), Some(""))]
+    #[case(json!({"notTrustDomains": ["cluster.*"]}), Some("cluster.local"), None)]
+    #[case(json!({"trustDomains": ["other"]}), Some("cluster.local"), Some("trustDomains other"))]
+    #[case(json!({"notTrustDomains": ["x"]}), None, Some("notTrustDomains x"))]
+    fn a_source_can_be_about_trust_domains(
+        #[case] fields: Value,
+        #[case] domain: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut source = Peer {
+            in_mesh: true,
+            trust_domain: domain.map(String::from),
+            ..Peer::default()
+        };
+        let fields = fields.as_object().unwrap();
+        let left = match_source(fields, &source, "default");
+        assert_eq!(left.as_deref(), expected);
+        // Without mTLS there is none.
+        source.in_mesh = false;
+        let positive = fields.contains_key("trustDomains");
+        assert_eq!(match_source(fields, &source, "default").is_none(), positive);
     }
 }

@@ -21,6 +21,7 @@ use super::text::{
 use super::theme;
 use super::whereis::where_view;
 use super::xds::xds_view;
+use super::ztunnel::ztunnel_body;
 use crate::app::{App, Focus, MTLS_TAB, XDS_TAB};
 use crate::mesh::envoy;
 use ratatui::Frame;
@@ -59,6 +60,7 @@ pub(super) const CONFIG_TABS: [(&str, &str); 1] = [("Mesh", "Mesh")];
 
 pub(super) const ISTIOD_TABS: [(&str, &str); 1] = [("Health", "Health")];
 
+pub(super) const MIGRATE_TABS: [(&str, &str); 1] = [("To ambient mode", "To ambient mode")];
 pub(super) const ANALYZE_TABS: [(&str, &str); 1] = [("Messages", "Messages")];
 
 pub(super) const WHERE_TABS: [(&str, &str); 1] = [("Clusters", "Clusters")];
@@ -214,12 +216,21 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
     if app.analysis.open {
         let (head, body, cursor, foot) = analyze_view(app, max);
         return Some(DetailView {
-            title: "Analyze".to_string(),
+            title: if app.analysis.migration {
+                "Migrate"
+            } else {
+                "Analyze"
+            }
+            .to_string(),
             facts: vec![
                 format!(" {} ", app.selected_namespace().unwrap_or("")),
                 String::new(),
             ],
-            tabs: &ANALYZE_TABS,
+            tabs: if app.analysis.migration {
+                &MIGRATE_TABS
+            } else {
+                &ANALYZE_TABS
+            },
             tab: 0,
             body,
             cursor,
@@ -361,7 +372,11 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
         });
     }
     let (ns, sa) = (&w.namespace, &w.service_account);
-    let version = w.proxy_version.as_deref().unwrap_or("-");
+    let version = match w.proxy_version.as_deref() {
+        Some(version) => format!("proxy {version}"),
+        None if app.is_ambient(w) => "ambient".to_string(),
+        None => "proxy -".to_string(),
+    };
     let routes = app.showing_inbound() || (app.showing_routes() && app.envoy.is_some());
     let (head, body, cursor, foot) = if routes {
         routes_view(app, max)
@@ -379,8 +394,8 @@ pub(super) fn detail_view(app: &App, max: usize) -> Option<DetailView> {
     Some(DetailView {
         title: truncate_pod(&w.name, max),
         facts: vec![
-            format!(" {ns} · sa/{sa} · proxy {version} "),
-            format!(" {ns} · proxy {version} "),
+            format!(" {ns} · sa/{sa} · {version} "),
+            format!(" {ns} · {version} "),
             format!(" {ns} "),
         ],
         tabs: &TABS,
@@ -513,6 +528,10 @@ pub(super) fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 pub(super) fn detail_body(app: &App, max: usize) -> Vec<Line<'static>> {
+    let workload = app.selected_workload.as_ref();
+    if let Some(w) = workload.filter(|w| app.is_ambient(w) && !app.showing_logs()) {
+        return ztunnel_body(app, w, max, unix_now());
+    }
     match app.detail_tab {
         // With the config at hand, `routes_view` and `xds_view` take over.
         0 | XDS_TAB => config_dump_pending(app),

@@ -5,6 +5,7 @@ use super::{App, ClusterState, RegistryReading};
 use crate::commands::Outcome;
 use crate::config::Detected;
 use crate::k8s::{self, ClusterInfo, IstioResource, NamespaceInfo};
+use crate::mesh::ambient;
 use crate::mesh::analyze::AnalyzeMessage;
 use crate::mesh::authz::AuthzPolicy;
 use crate::mesh::diagnose::Diagnosis;
@@ -12,7 +13,9 @@ use crate::mesh::envoy::{EnvoyView, RouteRow, destinations};
 use crate::mesh::gateway::Gateway;
 use crate::mesh::inbound::{Inbound, Ref};
 use crate::mesh::istiod::Reading;
+use crate::mesh::nodes::Nodes;
 use crate::mesh::xds::ProxyStatus;
+use crate::mesh::ztunnel;
 use ratatui::widgets::ListState;
 use std::time::Duration;
 
@@ -60,6 +63,11 @@ pub enum AppEvent {
         Ticket,
         anyhow::Result<(Vec<serde_json::Value>, Option<String>)>,
     ),
+    Ztunnel(Ticket, anyhow::Result<ztunnel::View>),
+    /// The pod of a waypoint, and what its Envoy has.
+    Waypoint(Ticket, anyhow::Result<(Ref, EnvoyView)>),
+    /// What enforces policies on a pod in ambient mode.
+    Ambient(Ticket, anyhow::Result<ambient::Evidence>),
     /// What the simulated request meets, matched by `id`.
     Simulated {
         id: u64,
@@ -73,6 +81,8 @@ pub enum AppEvent {
     },
     Registry(anyhow::Result<RegistryReading>),
     ControlPlane(anyhow::Result<Reading>),
+    /// ztunnel and istio-cni on each node, in ambient mode.
+    Nodes(Option<Nodes>),
     /// Diagnosis of the open request, matched by `id`.
     Diagnosed {
         id: u64,
@@ -175,7 +185,7 @@ impl App {
         self.routes_cursor = match chosen {
             Some(chosen) => rows.iter().position(|r| same(r, &chosen)),
             None => {
-                let configured = |r: &&&RouteRow| r.route.virtual_service.is_some();
+                let configured = |r: &&&RouteRow| r.route.source.is_some();
                 // Istio repeats VirtualServices on port 80, where the service
                 // may not exist: prefer one that leads somewhere.
                 let has = |cluster: &str| {
@@ -316,6 +326,7 @@ impl App {
             AppEvent::GatewayRoutes { id, result } => self.set_gateway_routes(id, result),
             AppEvent::Registry(result) => self.set_registry(result),
             AppEvent::ControlPlane(result) => self.set_control_plane(result),
+            AppEvent::Nodes(nodes) => self.set_nodes(nodes),
             AppEvent::Diagnosed { id, diagnosis } => {
                 if let Some(request) = self.request.as_mut().filter(|r| r.id == id) {
                     request.diagnosis = Some(diagnosis);
@@ -338,6 +349,19 @@ impl App {
             }
             AppEvent::ProxyStatus(ticket, result) => {
                 self.sync.receive(ticket, result);
+            }
+            AppEvent::Ztunnel(ticket, result) => {
+                if self.ztunnel.receive(ticket, result) && self.simulating_ambient() {
+                    self.resolve_simulation();
+                }
+            }
+            AppEvent::Waypoint(ticket, result) => {
+                if self.waypoint.receive(ticket, result) && self.simulating_ambient() {
+                    self.resolve_simulation();
+                }
+            }
+            AppEvent::Ambient(ticket, result) => {
+                self.ambient.receive(ticket, result);
             }
         }
     }

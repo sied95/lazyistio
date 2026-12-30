@@ -1,0 +1,238 @@
+# What lab/up.sh --ambient adds to bookinfo: callers, a pod outside the mesh, a
+# namespace with sidecars, and policies that ztunnel and the waypoint read
+# differently.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: legacy
+  labels:
+    istio-injection: enabled
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: curl
+  namespace: legacy
+spec:
+  selector: {matchLabels: {app: curl}}
+  template:
+    metadata: {labels: {app: curl}}
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: [sleep, infinity]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: curl
+  namespace: default
+spec:
+  selector: {matchLabels: {app: curl}}
+  template:
+    metadata: {labels: {app: curl}}
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: [sleep, infinity]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: outside
+  namespace: default
+spec:
+  selector: {matchLabels: {app: outside}}
+  template:
+    metadata:
+      labels:
+        app: outside
+        istio.io/dataplane-mode: none
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: [sleep, infinity]
+---
+# By the waypoint: HTTP holds.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: reviews-viewer
+  namespace: default
+spec:
+  targetRefs:
+    - kind: Service
+      group: ""
+      name: reviews
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: [cluster.local/ns/default/sa/bookinfo-productpage]
+      to:
+        - operation:
+            methods: [GET]
+---
+# By ztunnel, which drops the rule: nobody gets in.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: details-get
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: details
+  action: ALLOW
+  rules:
+    - to:
+        - operation:
+            methods: [GET]
+---
+# By ztunnel: no effect, or everything refused, depending on its version.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: ratings-no-admin
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: ratings
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            paths: ["/admin*"]
+---
+# A gateway of the Gateway API, and a route for it and for calls in the mesh.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: default
+  annotations:
+    networking.istio.io/service-type: ClusterIP
+spec:
+  gatewayClassName: istio
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      hostname: ratings.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ratings
+  namespace: default
+spec:
+  parentRefs:
+    - name: edge
+    - group: ""
+      kind: Service
+      name: ratings
+      port: 9080
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /ratings}
+      backendRefs:
+        - {name: ratings, port: 9080}
+    - backendRefs:
+        - {name: ratings, port: 9080}
+---
+# Only mTLS: callers outside the mesh are refused.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: productpage-strict
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: productpage
+  mtls:
+    mode: STRICT
+---
+# In ambient mode without a waypoint: only ztunnel is on the way.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: direct
+  labels:
+    istio.io/dataplane-mode: ambient
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: open
+  namespace: direct
+spec:
+  selector: {app: open}
+  ports: [{name: http, port: 9080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open
+  namespace: direct
+spec:
+  selector: {matchLabels: {app: open}}
+  template:
+    metadata: {labels: {app: open}}
+    spec:
+      containers:
+        - name: open
+          image: docker.io/istio/examples-bookinfo-ratings-v1:1.20.3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trusted
+  namespace: direct
+spec:
+  selector: {app: trusted}
+  ports: [{name: http, port: 9080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trusted
+  namespace: direct
+spec:
+  selector: {matchLabels: {app: trusted}}
+  template:
+    metadata: {labels: {app: trusted}}
+    spec:
+      containers:
+        - name: trusted
+          image: docker.io/istio/examples-bookinfo-ratings-v1:1.20.3
+---
+# Its port is not the one of the pods: the waypoint goes by the one of the Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ratings-web
+  namespace: default
+spec:
+  selector: {app: ratings}
+  ports: [{name: http, port: 80, targetPort: 9080}]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: ratings-web-closed
+  namespace: default
+spec:
+  targetRefs:
+    - kind: Service
+      group: ""
+      name: ratings-web
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            ports: ["80"]

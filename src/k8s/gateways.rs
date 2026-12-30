@@ -1,7 +1,7 @@
 //! The gateways of the cluster and what is behind them.
 
 use super::inbound::pod_labels;
-use super::pods::{pod_facts, pods_anywhere};
+use super::pods::{GATEWAY_NAME, pod_facts, pods_anywhere};
 use super::proxy::{fetch_listener_dump, fetch_route_dump};
 use super::resources::list_kind_in;
 use crate::mesh::envoy::{self, PathAction, PathRoute, RouteRow};
@@ -87,7 +87,7 @@ fn describe(m: &Value, istio: bool) -> (Ref, Option<String>, Vec<gateway::Server
         return (id, None, gateway::servers_of(m), selector);
     }
     // Istio labels the pods it deploys for them.
-    let labels = format!("gateway.networking.k8s.io/gateway-name={}", id.1);
+    let labels = format!("{GATEWAY_NAME}={}", id.1);
     let selector = (Some(id.0.clone()), labels, id.0.clone());
     let class = m["spec"]["gatewayClassName"]
         .as_str()
@@ -161,7 +161,7 @@ fn tls_rows(listeners: &Value) -> Vec<RouteRow> {
                 merged: 0,
                 route: PathRoute {
                     match_: "TLS (SNI)".to_string(),
-                    virtual_service: None,
+                    source: None,
                     action: PathAction::Forward(route.dests.clone()),
                 },
                 spec: Default::default(),

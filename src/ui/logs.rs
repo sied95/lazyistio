@@ -3,21 +3,32 @@
 use super::detail::home_namespace;
 use super::text::{bold, cell, error_line, fg, hint, truncate};
 use super::theme;
+use super::ztunnel::connection_row;
 use crate::app::App;
 use crate::app::State;
 use crate::mesh::envoy;
-use crate::mesh::{explain, observability};
+use crate::mesh::{explain, observability, ztunnel};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
 pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
+    let workload = app.selected_workload.as_ref();
+    let ambient = workload.is_some_and(|w| app.is_ambient(w));
+    let of = if ambient { "ztunnel" } else { "istio-proxy" };
     let logs = match app.logs.state() {
         State::Ready(logs) => logs,
         State::Failed(error) => return vec![error_line(error)],
-        State::Idle | State::Loading => return vec![hint("loading istio-proxy logs…")],
+        State::Idle | State::Loading => return vec![hint(format!("loading {of} logs…"))],
     };
     if logs.trim().is_empty() {
-        return vec![hint("no istio-proxy log entries yet")];
+        return if ambient {
+            vec![
+                hint("nothing about this pod in the recent log of its ztunnel"),
+                hint("connections are logged when they end"),
+            ]
+        } else {
+            vec![hint("no istio-proxy log entries yet")]
+        };
     }
     let filtered = !app.filters.logs.is_empty();
     let lines = app.log_lines();
@@ -26,6 +37,13 @@ pub(super) fn logs_body(app: &App, max: usize) -> Vec<Line<'static>> {
     }
 
     let home = home_namespace(app);
+    if ambient {
+        let row = |l: &str| match ztunnel::parse_log(l) {
+            Some(c) => connection_row(&c, home, max),
+            None => Line::from(fg(truncate(&l.replace('\t', " "), max), theme::GRAY)),
+        };
+        return lines.into_iter().map(row).collect();
+    }
     let entries: Vec<(&str, Option<observability::AccessLog>)> = lines
         .into_iter()
         .map(|l| (l, observability::parse_access_log(l)))

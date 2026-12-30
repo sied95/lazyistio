@@ -86,6 +86,8 @@ impl App {
             "settings"
         } else if self.istiod.open {
             "istiod"
+        } else if self.analysis.open && self.analysis.migration {
+            "migrate"
         } else if self.analysis.open {
             "analyze"
         } else if self.whereis.open {

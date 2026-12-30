@@ -1,6 +1,7 @@
 //! Renders the app. Reads the state and draws it; decides nothing.
 
 mod access;
+mod ambient;
 mod analyze;
 mod command_log;
 mod copy;
@@ -24,6 +25,7 @@ mod text;
 mod theme;
 mod whereis;
 mod xds;
+mod ztunnel;
 
 pub use copy::{Copyable, copyable};
 

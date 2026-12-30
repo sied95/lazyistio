@@ -5,6 +5,8 @@ mod config;
 #[cfg(test)]
 mod e2e;
 mod k8s;
+#[cfg(test)]
+mod live_ambient;
 mod mesh;
 mod palette;
 mod run;
