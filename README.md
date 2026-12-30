@@ -130,9 +130,12 @@ that version, in sidecar mode. Others may work, but nobody checks. The dates are
 On macOS and Linux, Intel or ARM:
 
 ```sh
-curl -fsSL "https://github.com/sied95/lazyistio/releases/latest/download/lazyistio-$(uname -s)-$(uname -m).tar.gz" | tar xz lazyistio
-sudo mv lazyistio /usr/local/bin/
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/sied95/lazyistio/releases/latest/download/lazyistio-$(uname -s)-$(uname -m).tar.gz" | tar xz -C ~/.local/bin lazyistio
 ```
+
+`~/.local/bin` has to be on your `PATH`. Any other folder works too, but lazyistio can only
+[update itself](#updates) in one that you can write to.
 
 All the files, with their checksums, are in the
 [releases](https://github.com/sied95/lazyistio/releases).
@@ -151,6 +154,17 @@ later:
 ```sh
 cargo install --path . --locked
 ```
+
+### Updates
+
+When there is a new version, the Cluster panel says so. `:update` shows it, and after you
+confirm, downloads it from the releases, verifies its checksum and replaces the program. If
+Homebrew, Nix or Cargo installed it, or the folder is not yours to write to, it gives you
+the command to run instead.
+
+To know, lazyistio asks GitHub for the latest release once, when it starts. Nothing about
+you or your cluster is sent. To turn that off, set `LAZYISTIO_NO_UPDATE_CHECK=1`: then only
+`:update` asks.
 
 ## Getting started
 
@@ -253,6 +267,7 @@ checks the formatting on each commit, and runs clippy on each push.
 | `src/k8s/` | everything asked of the cluster |
 | `src/app/` | state, keys and background tasks |
 | `src/ui/` | rendering, one file for each tab or panel |
+| `src/update/` | finding and installing new versions |
 | `src/explain/` | texts of the help and of `:explain`, in Markdown |
 
 To look at the screens without a cluster, the tests can write them as HTML:
