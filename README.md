@@ -43,6 +43,7 @@ cluster, and explains it in terms of Istio.
 | How does traffic reach this pod? | **Routes**, `e` for Inbound |
 | Why did this request fail? | **Logs**, `Enter` on the line |
 | Where would this request go, and who would let it in? | **Simulation**, `s` |
+| What if the destination is slow? Do my retries work? | **Routes**, in the path of the request |
 | Who can call this pod? | **Access**, `5` |
 | Is mTLS really on? Until when is the certificate valid? | **mTLS**, `6` |
 | Did my change reach this pod? | **xDS**, `7` |
@@ -158,7 +159,8 @@ cargo install --path . --locked
 ### Updates
 
 When there is a new version, the Cluster panel says so. `:update` shows it, and after you
-confirm, downloads it from the releases, verifies its checksum and replaces the program. If
+confirm, downloads it from the releases, verifies its checksum, replaces the program and
+tells what is new, from the [changelog](CHANGELOG.md). If
 Homebrew, Nix or Cargo installed it, or the folder is not yours to write to, it gives you
 the command to run instead.
 
@@ -243,7 +245,7 @@ lazyistio is young. It is tested on [these versions of Istio](#versions-of-istio
   Access applies the rules of a sidecar, which can be wrong for HTTP rules enforced by
   ztunnel, and does not evaluate policies attached with `targetRefs`.
 - The simulation does not run what an `EnvoyFilter` adds, such as rate limits or Lua,
-  nor JWT validation, fault injection, retries and timeouts.
+  nor JWT validation.
 - The simulation does not read the `Sidecar` resource of the root namespace.
 - Inbound follows VirtualServices, not HTTPRoutes of the Gateway API.
 - Routes and policies of other clusters are not visible: only where services run.
