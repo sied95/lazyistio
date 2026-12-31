@@ -30,6 +30,8 @@
               ./Cargo.toml
               ./Cargo.lock
               ./src
+              # The tests look for the version in it.
+              ./CHANGELOG.md
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;

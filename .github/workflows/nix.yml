@@ -4,9 +4,9 @@ name: Nix
 on:
   push:
     branches: [main]
-    paths: [flake.*, Cargo.*, "src/**", .github/workflows/nix.yml]
+    paths: [flake.*, Cargo.*, "src/**", CHANGELOG.md, .github/workflows/nix.yml]
   pull_request:
-    paths: [flake.*, Cargo.*, "src/**", .github/workflows/nix.yml]
+    paths: [flake.*, Cargo.*, "src/**", CHANGELOG.md, .github/workflows/nix.yml]
   workflow_dispatch:
 
 permissions:
