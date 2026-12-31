@@ -3,8 +3,10 @@
 
 mod github;
 mod install;
+mod news;
 
 pub use install::ByHand;
+pub use news::News;
 
 use anyhow::{Context, Result, bail};
 use github::Github;
@@ -97,12 +99,17 @@ pub async fn offer() -> Result<Option<Offer>> {
     Ok(Some(Offer { version, path, how }))
 }
 
-/// Until the last step nothing is written, so stopping it leaves no trace.
-pub async fn install(offer: &Offer, tell: impl Fn(Step)) -> Result<()> {
+/// Until the last step nothing is written, so stopping it leaves no trace. Tells
+/// what is new in the version.
+pub async fn install(offer: &Offer, tell: impl Fn(Step)) -> Result<Vec<News>> {
     fetch_and_replace(&Github::new(), offer, tell).await
 }
 
-async fn fetch_and_replace(github: &Github, offer: &Offer, tell: impl Fn(Step)) -> Result<()> {
+async fn fetch_and_replace(
+    github: &Github,
+    offer: &Offer,
+    tell: impl Fn(Step),
+) -> Result<Vec<News>> {
     let name = install::archive_name().context("no binary for this system")?;
     let archive = github
         .download(offer.version, &name, |done, total| {
@@ -118,8 +125,9 @@ async fn fetch_and_replace(github: &Github, offer: &Offer, tell: impl Fn(Step)) 
     tell(Step::Install);
     let (path, version) = (offer.path.clone(), offer.version);
     tokio::task::spawn_blocking(move || {
-        let program = install::unpack(&archive)?;
-        install::replace(&path, &program, version)
+        let content = install::unpack(&archive)?;
+        install::replace(&path, &content.program, version)?;
+        Ok(news::of(&content.changelog, version))
     })
     .await?
 }

@@ -2,7 +2,7 @@
 
 use super::loaded::Ticket;
 use super::{App, AppEvent};
-use crate::update::{self, How, Offer, Step, Version};
+use crate::update::{self, How, News, Offer, Step, Version};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::process::Stdio;
 use tokio::task::AbortHandle;
@@ -11,8 +11,8 @@ use tokio::task::AbortHandle;
 pub struct Update {
     /// A newer version, once one was found.
     pub available: Option<Version>,
-    /// The one that runs the next time.
-    pub installed: Option<Version>,
+    /// The one that runs the next time, and what is new in it.
+    pub installed: Option<(Version, Vec<News>)>,
     /// What the window shows; `None` while it is closed.
     pub stage: Option<Stage>,
     /// What the window waits for.
@@ -25,7 +25,7 @@ pub enum Stage {
     UpToDate,
     Offered(Offer),
     Installing(Offer, Step),
-    Installed(Version),
+    Installed(Version, Vec<News>),
     /// With the step that failed, unless it was looking for a version.
     Failed(Option<(Offer, Step)>, String),
 }
@@ -42,8 +42,8 @@ impl App {
     }
 
     pub(super) fn open_update(&mut self) {
-        if let Some(version) = self.update.installed {
-            self.update.stage = Some(Stage::Installed(version));
+        if let Some((version, news)) = self.update.installed.clone() {
+            self.update.stage = Some(Stage::Installed(version, news));
             return;
         }
         self.update.stage = Some(Stage::Looking);
@@ -75,7 +75,7 @@ impl App {
             })
             .await;
             match result {
-                Ok(()) => Stage::Installed(offer.version),
+                Ok(news) => Stage::Installed(offer.version, news),
                 Err(e) => {
                     let step = last.into_inner().unwrap_or(start);
                     Stage::Failed(Some((offer, step)), format!("{e:#}"))
@@ -115,9 +115,9 @@ impl App {
         match &stage {
             Stage::Offered(offer) => self.update.available = Some(offer.version),
             Stage::UpToDate => self.update.available = None,
-            Stage::Installed(version) => {
+            Stage::Installed(version, news) => {
                 self.update.available = None;
-                self.update.installed = Some(*version);
+                self.update.installed = Some((*version, news.clone()));
             }
             _ => {}
         }
@@ -139,7 +139,7 @@ impl App {
                 self.cancel_update();
                 self.update.stage = None;
             }
-            (KeyCode::Enter, Stage::UpToDate | Stage::Installed(_)) => self.update.stage = None,
+            (KeyCode::Enter, Stage::UpToDate | Stage::Installed(..)) => self.update.stage = None,
             (KeyCode::Enter, Stage::Offered(offer)) => {
                 if matches!(offer.how, How::Here { .. }) {
                     self.install_update(offer);
@@ -152,8 +152,11 @@ impl App {
                     self.copy_requested = true;
                 }
             }
-            (KeyCode::Char('o'), Stage::Offered(offer)) => {
-                let page = offer.version.notes();
+            (
+                KeyCode::Char('o'),
+                Stage::Offered(Offer { version, .. }) | Stage::Installed(version, _),
+            ) => {
+                let page = version.notes();
                 self.notice = Some(match open_page(&page) {
                     Ok(()) => Ok(format!("opened {page}")),
                     Err(_) => Err(format!("no browser here: {page}")),

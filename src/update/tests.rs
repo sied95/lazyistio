@@ -54,7 +54,8 @@ async fn github(archive: Vec<u8>, sums: String) -> Github {
 
 fn archive(program: &str) -> Vec<u8> {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    for (name, text) in [("LICENSE", "free"), ("lazyistio", program)] {
+    let changelog = "## 9.1.0\n\n- **More**: of it\n\n## 9.0.0\n\n- Less\n";
+    for (name, text) in [("lazyistio", program), ("CHANGELOG.md", changelog)] {
         let mut header = tar::Header::new_gnu();
         header.set_size(text.len() as u64);
         header.set_mode(0o755);
@@ -138,11 +139,13 @@ async fn the_program_is_replaced() {
     assert_eq!(github.size(NEXT, &name).await.unwrap(), Some(size));
 
     let steps = Mutex::new(Vec::new());
-    fetch_and_replace(&github, &installed.offer(), |step| {
+    let news = fetch_and_replace(&github, &installed.offer(), |step| {
         steps.lock().unwrap().push(step)
     })
     .await
     .unwrap();
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0].title.as_deref(), Some("More"));
     assert_eq!(fs::read_to_string(installed.program()).unwrap(), program);
     let mode = fs::metadata(installed.program())
         .unwrap()

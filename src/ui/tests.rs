@@ -35,7 +35,7 @@ use crate::mesh::registry::Registry;
 use crate::mesh::resilience::Resilience;
 use crate::mesh::time;
 use crate::mesh::xds::{ProxyStatus, SyncStatus};
-use crate::update::{ByHand, How, Offer, Step, Version};
+use crate::update::{ByHand, How, News, Offer, Step, Version};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -3728,7 +3728,20 @@ async fn an_update_is_offered_and_installed(
     row(&screen, "✓ checksum");
     row(&screen, "● install");
 
-    app.show_update(Stage::Installed(Version::parse("v9.1.0").unwrap()));
+    let news = |i: usize| News {
+        title: Some(format!("Feature {i}")),
+        text: "what it is good for, in a sentence that takes two lines of the window".into(),
+    };
+    let news: Vec<News> = (1..=12).map(news).collect();
+    app.show_update(Stage::Installed(Version::parse("v9.1.0").unwrap(), news));
+    let screen = draw(&mut app, w, h);
+    row(&screen, "● Feature 1  what it is good for");
+    row(&screen, "esc close");
+    assert_eq!(
+        screen.contains("more in the release notes"),
+        h < 30,
+        "{screen}"
+    );
     row(&draw(&mut app, w, h), "✓ Updated to v9.1.0");
     press(&mut app, "\x1b");
     assert!(app.update.stage.is_none());

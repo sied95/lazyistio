@@ -148,17 +148,29 @@ pub(super) fn verify(archive: &[u8], name: &str, sums: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unpack(archive: &[u8]) -> Result<Vec<u8>> {
+pub(super) struct Content {
+    pub(super) program: Vec<u8>,
+    /// Empty if there is none: it is no reason not to install.
+    pub(super) changelog: String,
+}
+
+pub(super) fn unpack(archive: &[u8]) -> Result<Content> {
+    let mut program = None;
+    let mut changelog = Vec::new();
     let mut archive = tar::Archive::new(GzDecoder::new(archive));
     for file in archive.entries()? {
         let mut file = file.context("the download is damaged")?;
-        if file.path()?.as_ref() == Path::new(PROGRAM) {
-            let mut program = Vec::new();
-            file.read_to_end(&mut program)?;
-            return Ok(program);
+        let path = file.path()?.into_owned();
+        if path == Path::new(PROGRAM) {
+            file.read_to_end(program.insert(Vec::new()))?;
+        } else if path == Path::new("CHANGELOG.md") {
+            file.read_to_end(&mut changelog)?;
         }
     }
-    bail!("the download has no {PROGRAM} in it")
+    Ok(Content {
+        program: program.with_context(|| format!("the download has no {PROGRAM} in it"))?,
+        changelog: String::from_utf8_lossy(&changelog).into_owned(),
+    })
 }
 
 /// The program that runs is not touched: it goes on from the old file, which is
