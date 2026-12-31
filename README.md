@@ -139,7 +139,12 @@ curl -fsSL "https://github.com/sied95/lazyistio/releases/latest/download/lazyist
 [update itself](#updates) in one that you can write to.
 
 All the files, with their checksums, are in the
-[releases](https://github.com/sied95/lazyistio/releases).
+[releases](https://github.com/sied95/lazyistio/releases). From 0.1.3 on, the
+[GitHub CLI](https://cli.github.com) can check that one was built from this repository:
+
+```sh
+gh attestation verify lazyistio-*.tar.gz --repo sied95/lazyistio
+```
 
 With [Nix](https://nixos.org) and flakes enabled, on Linux and on Macs with Apple
 silicon, try it without installing, or keep it:
