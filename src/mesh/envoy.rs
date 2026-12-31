@@ -3,6 +3,7 @@
 use crate::mesh::mtls;
 use crate::mesh::proxy_log::{self, AccessLogging};
 use crate::mesh::pushed::{self, Pushed};
+use crate::mesh::resilience::Resilience;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -375,6 +376,8 @@ pub struct RouteSpec {
     pub rewrite: Value,
     /// The virtual host redirects plain HTTP to HTTPS.
     pub https_only: bool,
+    /// `None` if it does not forward HTTP.
+    pub resilience: Option<Resilience>,
 }
 
 /// Virtual hosts of the proxy itself (metrics, health) and of inbound traffic.
@@ -458,6 +461,7 @@ pub fn route_rows(config_dump: &Value) -> Vec<RouteRow> {
                         matcher: source["match"].clone(),
                         rewrite: rewrites(&source["route"]),
                         https_only,
+                        resilience: Resilience::of(source),
                     },
                 };
                 if catch_all {

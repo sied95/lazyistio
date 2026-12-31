@@ -78,6 +78,7 @@ It is read from the Envoy of the pod, so it is what is in effect, not what the Y
 - ✗NC | the destination does not exist for this sidecar: 503 NC
 - ⇄ | in another cluster, by the gateway there
 - ×3 | the same route on 3 ports
+- ▲ fault | delays or errors injected on purpose by a VirtualService
 
 # inbound | Routes · Inbound
 How traffic reaches this pod through the gateways: Service, VirtualService, Gateway and route. Its own sidecar does not know this, so it is read from a gateway.

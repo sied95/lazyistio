@@ -9,6 +9,7 @@ use crate::app::{App, Place};
 use crate::mesh::envoy::{self, Missing, PathAction, PathDest, RouteRow};
 use crate::mesh::inbound::{self, Origin, TableRow};
 use crate::mesh::mtls::Outbound;
+use crate::mesh::resilience::{self, Resilience, seconds};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
@@ -386,6 +387,11 @@ pub(super) fn routes_view(app: &App, max: usize) -> TableView {
                     if app.show_inbound && note.is_empty() && leads_here(app, &d.cluster) {
                         note = if spare >= 10 { "◀ this pod" } else { "◀" }.to_string();
                     }
+                    let mut color = color;
+                    if note.is_empty() && resilience::has_fault(r) {
+                        note = if spare >= 7 { "▲ fault" } else { "▲" }.to_string();
+                        color = Some(theme::YELLOW);
+                    }
                     // In a mesh of several clusters: where it goes from here.
                     let place = whereabouts
                         .get(d.cluster.as_str())
@@ -648,6 +654,24 @@ pub(super) fn path_lines(
                 ],
             );
         }
+        for (label, value) in r.spec.resilience.iter().flat_map(resilience_rows) {
+            step(label, value);
+        }
+    } else if let Some(limits) = r.spec.resilience.as_ref().filter(|l| !l.is_default()) {
+        text.push(Line::from(fg(
+            format!(
+                " │  timeout {}  ·  retries {}",
+                limits.timeout_text(),
+                limits.retries_text()
+            ),
+            theme::GRAY,
+        )));
+        if let Some(fault) = &limits.fault {
+            text.push(Line::from(fg(
+                format!(" │  ▲ fault: {}", fault.text()),
+                theme::YELLOW,
+            )));
+        }
     }
     let dests = envoy::destinations(&r.route);
     let own = item.from == Origin::Own;
@@ -790,6 +814,42 @@ pub(super) fn path_lines(
         ]));
     }
     text
+}
+
+/// Timeout, retries and injected faults of a route. What nobody configured fits
+/// in a line; the rest tells what it comes to.
+pub(super) fn resilience_rows(r: &Resilience) -> Vec<(&'static str, Vec<Span<'static>>)> {
+    let (timeout, retries) = (r.timeout_text(), r.retries_text());
+    if r.is_default() {
+        let text = format!("{timeout}  ·  retries {retries}");
+        return vec![("timeout", vec![fg(text, theme::GRAY)])];
+    }
+    let warn = |text: String| vec![fg(format!("▲ {text}"), theme::YELLOW)];
+    let mut rows = Vec::new();
+    if let Some(fault) = &r.fault {
+        rows.push(("fault", warn(fault.text())));
+    }
+    rows.push(("timeout", vec![Span::raw(timeout)]));
+    rows.push(("retries", vec![Span::raw(retries)]));
+    // Nothing is sent when all of it is answered by the fault.
+    if r.fault.as_ref().and_then(|f| f.stops_all()).is_none() {
+        rows.push(("if slow", vec![Span::raw(when_slow(r))]));
+    }
+    rows.extend(r.warnings().into_iter().map(|w| ("", warn(w))));
+    rows
+}
+
+/// What a destination that never answers comes to.
+fn when_slow(r: &Resilience) -> String {
+    let slow = r.when_slow();
+    let requests = match slow.requests {
+        1 => "1 request sent".to_string(),
+        n => format!("{n} requests sent"),
+    };
+    match slow.wait {
+        Some(wait) => format!("504 after {}, with {requests}", seconds(wait)),
+        None => format!("waits for as long as the client does, with {requests}"),
+    }
 }
 
 fn named_like_a_gateway(fqdn: &str) -> bool {

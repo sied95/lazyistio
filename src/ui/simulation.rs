@@ -1,7 +1,7 @@
 //! Simulation view: where a request would go, and why.
 
 use super::detail::home_namespace;
-use super::routes::{envoy_answer, health_span, known_health, missing};
+use super::routes::{envoy_answer, health_span, known_health, missing, resilience_rows};
 use super::text::{Lines, bold, cell, fg, heading, hint, short_resource, width};
 use super::theme;
 use crate::app::{App, Gate, Place, Reach, Remote, Simulation};
@@ -160,9 +160,7 @@ pub(super) fn simulation_body(app: &App, s: &Simulation) -> Lines {
     }
     text.push(Line::default());
     text.push(hint("no traffic was sent"));
-    text.push(hint(
-        "not simulated: EnvoyFilter, JWT, fault injection, timeouts",
-    ));
+    text.push(hint("not simulated: EnvoyFilter, JWT"));
     text
 }
 
@@ -245,6 +243,13 @@ fn headline(app: &App, s: &Simulation, r: &Resolution, has_gateway: bool) -> (St
     {
         return (
             "403: the request is denied at the gateway.".to_string(),
+            theme::RED,
+        );
+    }
+    let fault = row.spec.resilience.as_ref().and_then(|r| r.fault.as_ref());
+    if let Some(status) = fault.and_then(|f| f.stops_all()) {
+        return (
+            format!("{status}: the route injects this error, and no request leaves the {proxy}."),
             theme::RED,
         );
     }
@@ -735,6 +740,8 @@ fn push_route(text: &mut Lines, r: &Resolution, home: &str) {
         text.extend(
             rewritten.map(|sent| step("→", theme::BLUE, "rewritten", vec![Span::raw(sent)])),
         );
+        let rows = row.spec.resilience.iter().flat_map(resilience_rows);
+        text.extend(rows.map(|(label, value)| step(" ", theme::GRAY, label, value)));
     }
 }
 

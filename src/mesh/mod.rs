@@ -17,6 +17,7 @@ pub mod observability;
 pub mod proxy_log;
 pub mod pushed;
 pub mod registry;
+pub mod resilience;
 pub mod sidecar;
 pub mod simulate;
 pub mod time;

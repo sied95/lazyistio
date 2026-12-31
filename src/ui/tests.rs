@@ -32,6 +32,7 @@ use crate::mesh::mtls::{Cert, Outbound, Secret};
 use crate::mesh::proxy_log::{AccessLogging, Level};
 use crate::mesh::pushed::Kind;
 use crate::mesh::registry::Registry;
+use crate::mesh::resilience::Resilience;
 use crate::mesh::time;
 use crate::mesh::xds::{ProxyStatus, SyncStatus};
 use crate::update::{ByHand, How, Offer, Step, Version};
@@ -3786,4 +3787,91 @@ async fn an_update_that_was_cancelled_stays_closed() {
     press(&mut app, ":s?");
     assert!(app.prompt.is_none() && app.help.is_none());
     assert!(press(&mut app, "q"));
+}
+
+/// Timeouts, retries and faults, as Envoy has them, on the routes of a host.
+fn limit(app: &mut App, host: &str, route: Value, filters: Value) {
+    let mut view = app.envoy().unwrap().clone();
+    let entry = json!({"route": route, "typed_per_filter_config": filters});
+    for row in view.routes.iter_mut().filter(|r| r.vhost.starts_with(host)) {
+        row.spec.resilience = Resilience::of(&entry);
+    }
+    app.opened().envoy = Loaded::default();
+    app.read_envoy(Ok(view));
+    app.focus = Focus::Detail;
+    app.opened().routes_cursor = 0;
+}
+
+#[tokio::test]
+async fn timeouts_and_retries_are_told_with_the_route() {
+    let on = "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes";
+    let retry = json!({"retry_on": on, "num_retries": 2});
+    let mut app = app();
+    limit(
+        &mut app,
+        "details.",
+        json!({"timeout": "0s", "retry_policy": retry}),
+        json!({}),
+    );
+    let screen = draw(&mut app, 180, 50);
+    row(
+        &screen,
+        "timeout  none  ·  retries 2, only on connection errors (default)",
+    );
+    assert!(!screen.contains("if slow"), "{screen}");
+    // Not a word about what nobody configured, where there is no room.
+    assert!(!draw(&mut app, 80, 24).contains("timeout"));
+
+    let retry = json!({"retry_on": on, "num_retries": 3, "per_try_timeout": "1s"});
+    limit(
+        &mut app,
+        "details.",
+        json!({"timeout": "9s", "retry_policy": retry}),
+        json!({}),
+    );
+    let screen = draw(&mut app, 180, 50);
+    row(&screen, "timeout  9s");
+    row(&screen, "retries  3 × 1s, only on connection errors");
+    row(&screen, "if slow  504 after 1s, with 1 request sent");
+    row(
+        &screen,
+        "▲ a slow try is not retried: retryOn needs 5xx or reset",
+    );
+    row(&draw(&mut app, 80, 24), "timeout 9s  ·  retries 3 × 1s");
+}
+
+fn teapot() -> Value {
+    json!({"envoy.filters.http.fault": {"abort": {"http_status": 418, "percentage": {"numerator": 100}}}})
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_injected_fault_stands_out(
+    #[values((80, 24), (120, 36), (180, 50))] (w, h): (u16, u16),
+) {
+    let mut app = app();
+    limit(&mut app, "details.", json!({"timeout": "2s"}), teapot());
+    let screen = draw(&mut app, w, h);
+    assert!(row(&screen, "/* ").contains('▲'), "{screen}");
+    row(&screen, "answers 418 to all");
+}
+
+#[tokio::test]
+async fn a_request_stopped_by_a_fault_goes_nowhere() {
+    let mut app = app_with_canary();
+    limit(
+        &mut app,
+        "cart-service.",
+        json!({"timeout": "2s"}),
+        teapot(),
+    );
+    press(&mut app, ":simulate\n\x15cart-service/\n");
+    let screen = draw(&mut app, 180, 50);
+    row(
+        &screen,
+        "418: the route injects this error, and no request leaves the sidecar.",
+    );
+    row(&screen, "fault     ▲ answers 418 to all requests");
+    row(&screen, "timeout   2s");
+    assert!(!screen.contains("if slow"), "{screen}");
 }

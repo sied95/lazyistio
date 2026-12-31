@@ -109,6 +109,10 @@ The focused panel grows when its list does not fit.
     repeated on several ports is one row (`allow_any ×3`). Read from the Envoy
     config, so it shows what is in effect. Outlier ejections are not part of
     `/config_dump` and are not shown.
+
+    The path also has the timeout and the retries of the route
+    ([more](#timeouts-retries-and-faults)). `▲ fault` marks the ones with an
+    injected fault.
   - **Inbound** — how traffic reaches this pod, which its own sidecar does not
     know: Services that select it → VirtualServices → Gateway → the HTTP routes
     in the Envoy of one ready gateway pod. `◀ this pod` marks the destinations
@@ -251,9 +255,30 @@ client outside the mesh, through the gateway.
   clusters are not visible from here. A service that runs elsewhere does not come
   in by the gateway of this cluster, and the simulation says so.
 - What the request does not tell (client address, JWT, external authorizers) is
-  reported as such instead of being guessed. EnvoyFilter, JWT validation, fault
-  injection, retries and timeouts are not simulated, and only the gateways that
-  route to this workload are considered.
+  reported as such instead of being guessed. EnvoyFilter and JWT validation are
+  not simulated, and only the gateways that route to this workload are
+  considered.
+- The timeout, the retries and the injected faults of the route are told with it.
+  A fault that answers all the requests is the result of the simulation.
+
+## Timeouts, retries and faults
+
+They come from the Envoy config, so what nobody configured is there too. By
+default Istio sets no timeout and 2 retries, which only cover connection errors
+and the gRPC answers `unavailable` and `cancelled`: neither a slow destination nor
+a 503 from it is tried again.
+
+`if slow` tells what a destination that takes the request and never answers comes
+to: when the caller gets the 504, and how many requests are sent for it. What does
+not do what it seems to is flagged:
+
+| Warning | Why |
+|---|---|
+| a slow try is not retried | `perTryTimeout` without `5xx`, `gateway-error` or `reset` in `retryOn` ends the request, however many `attempts` there are |
+| only 2 of the 4 tries fit in the timeout | `timeout` is for all the tries together |
+| the timeout ends before a single try | `perTryTimeout` is never reached |
+| the injected delay does not count in the timeout | the fault comes first, and the timeout starts after it |
+| the injected error is not retried | same: retries only start once a request is sent |
 
 ## Request view (press `Enter` on a log line)
 
