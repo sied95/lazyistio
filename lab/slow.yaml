@@ -1,0 +1,169 @@
+# A service that takes 20s to answer /slow, and counts what it gets. The header
+# x-case picks a route, each with other timeouts, retries and faults.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slow
+data:
+  server.py: |
+    import http.server
+    import signal
+    import sys
+    import time
+
+    received = {}
+
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            case = self.headers.get("x-case", "")
+            if self.path == "/count":
+                body = str(received.get(case, 0))
+            else:
+                received[case] = received.get(case, 0) + 1
+                body = "done\n"
+                if self.path == "/slow":
+                    time.sleep(20)
+            try:
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+            except OSError:
+                pass  # The caller gave up.
+
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+    http.server.ThreadingHTTPServer(("", 9080), Handler).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: slow
+  labels:
+    app: slow
+spec:
+  selector:
+    app: slow
+  ports:
+    - name: http
+      port: 9080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slow-v1
+  labels:
+    app: slow
+    version: v1
+spec:
+  selector:
+    matchLabels:
+      app: slow
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: slow
+        version: v1
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: slow
+          # Any image with Python: this one is already in the lab.
+          image: docker.io/istio/examples-bookinfo-productpage-v1:1.20.3
+          command: [python3, /app/server.py]
+          ports:
+            - containerPort: 9080
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: slow
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: slow
+spec:
+  hosts:
+    - slow
+  http:
+    - name: retries that never happen
+      match:
+        - uri:
+            exact: /slow
+          headers:
+            x-case:
+              exact: tries
+      retries:
+        attempts: 3
+        perTryTimeout: 1s
+      route:
+        - destination:
+            host: slow
+    - name: retries that do
+      match:
+        - uri:
+            exact: /slow
+          headers:
+            x-case:
+              exact: retried
+      retries:
+        attempts: 2
+        perTryTimeout: 1s
+        retryOn: 5xx
+      route:
+        - destination:
+            host: slow
+    - name: more retries than time
+      match:
+        - uri:
+            exact: /slow
+          headers:
+            x-case:
+              exact: budget
+      timeout: 3s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: 5xx,reset
+      route:
+        - destination:
+            host: slow
+    - name: a delay before the timeout
+      match:
+        - uri:
+            exact: /slow
+          headers:
+            x-case:
+              exact: delay
+      timeout: 1s
+      fault:
+        delay:
+          percentage:
+            value: 100
+          fixedDelay: 2s
+      route:
+        - destination:
+            host: slow
+    - name: an error on purpose
+      match:
+        - uri:
+            exact: /slow
+          headers:
+            x-case:
+              exact: abort
+      fault:
+        abort:
+          percentage:
+            value: 100
+          httpStatus: 418
+      route:
+        - destination:
+            host: slow
+    - route:
+        - destination:
+            host: slow

@@ -27,7 +27,7 @@ echo "== labeling default ns for injection =="
 kubectl --context "$CTX" label namespace default istio-injection=enabled --overwrite
 
 echo "== deploying bookinfo =="
-kubectl --context "$CTX" apply -f "$LAB_DIR/bookinfo.yaml"
+kubectl --context "$CTX" apply -f "$LAB_DIR/bookinfo.yaml" -f "$LAB_DIR/slow.yaml"
 
 echo "== waiting for bookinfo rollout =="
 kubectl --context "$CTX" wait deploy --all -n default --for=condition=available --timeout=300s

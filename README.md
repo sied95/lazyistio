@@ -193,7 +193,8 @@ All the keys and commands are in the [guide](docs/guide.md#keys).
 ### No mesh at hand?
 
 With `docker`, `kind`, `kubectl` and `istioctl` installed, this creates a local cluster with
-Istio and the bookinfo sample. It also makes it the current context:
+Istio, the bookinfo sample, and a slow service to see timeouts, retries and injected faults
+(open `productpage` and filter its routes by `/slow`). It also makes it the current context:
 
 ```sh
 lab/up.sh

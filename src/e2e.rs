@@ -191,8 +191,8 @@ async fn the_mesh_is_recognized() {
     if let Ok(version) = std::env::var("ISTIO_VERSION") {
         row(&screen, &format!("istiod {version}"));
     }
-    // details, productpage, ratings and three of reviews.
-    assert_eq!(screen.matches("● SYNCED").count(), 6, "{screen}");
+    // details, productpage, ratings, slow and three of reviews.
+    assert_eq!(screen.matches("● SYNCED").count(), 7, "{screen}");
     assert!(!screen.contains("NO SIDECAR"), "{screen}");
 
     app.press(":config\n");
@@ -212,7 +212,7 @@ async fn the_sync_state_comes_from_istiod_or_istioctl() {
     app.press("r");
     app.see(&["≈ istioctl proxy-status -n default"]).await;
     let screen = app.see(&["● SYNCED"]).await;
-    assert_eq!(screen.matches("● SYNCED").count(), 6, "{screen}");
+    assert_eq!(screen.matches("● SYNCED").count(), 7, "{screen}");
 
     // Nothing answers there.
     app.app.profile.istiod_metrics_port = 1;
@@ -223,7 +223,7 @@ async fn the_sync_state_comes_from_istiod_or_istioctl() {
     app.press("r");
     app.see(&["$ istioctl proxy-status -n default"]).await;
     let screen = app.see(&["● SYNCED"]).await;
-    assert_eq!(screen.matches("● SYNCED").count(), 6, "{screen}");
+    assert_eq!(screen.matches("● SYNCED").count(), 7, "{screen}");
 }
 
 #[tokio::test]
@@ -396,9 +396,9 @@ async fn gateways_are_told_by_what_they_run() {
 async fn istiod_answers_about_itself_and_the_services() {
     let mut app = Lazyistio::start().await;
     app.press(":istiod\n");
-    // Bookinfo and the two gateways.
+    // The workloads and the two gateways.
     let screen = app.see(&["● istiod-", "proxy versions"]).await;
-    assert!(row(&screen, "proxy versions").contains("(8)"), "{screen}");
+    assert!(row(&screen, "proxy versions").contains("(9)"), "{screen}");
 
     app.press("\x1b:where reviews\n");
     let screen = app.see(&["Available in 1 cluster"]).await;
@@ -429,4 +429,51 @@ async fn analyze_finds_what_is_wrong() {
     };
     app.press("r");
     app.see(&["IST0101", "e2e-broken"]).await;
+}
+
+/// A request to the slow service: its status, how many seconds it took, and how
+/// many requests the service got.
+fn ask_slow(case: &str) -> (u16, u64, u64) {
+    let script = format!(
+        "import http.client, time\n\
+         def get(path):\n \
+           c = http.client.HTTPConnection('slow', 9080, timeout=15)\n \
+           c.request('GET', path, headers={{'x-case': '{case}'}})\n \
+           r = c.getresponse()\n \
+           return r.status, r.read()\n\
+         before = int(get('/count')[1])\n\
+         start = time.time()\n\
+         status = get('/slow')[0]\n\
+         print(status, round(time.time() - start), int(get('/count')[1]) - before)"
+    );
+    let exec = ["exec", &pod_of("productpage"), "-c", "productpage", "--"];
+    let answer = kubectl(&[&exec[..], &["python", "-c", &script]].concat());
+    let numbers: Vec<u64> = answer.split(' ').map(|n| n.parse().expect(n)).collect();
+    (numbers[0] as u16, numbers[1], numbers[2])
+}
+
+#[tokio::test]
+#[ignore = "requires the lab"]
+async fn timeouts_and_retries_agree_with_real_requests() {
+    let mut app = Lazyistio::on("productpage").await;
+    // What Istio sets by itself, whatever its version.
+    app.press("/details:9080\n");
+    app.see(&["timeout  none  ·  retries 2, only on connection errors (default)"])
+        .await;
+
+    for (case, seconds, requests, warning) in [
+        ("tries", 1, 1, "a slow try is not retried"),
+        ("retried", 3, 3, "3 requests sent"),
+        ("budget", 3, 2, "only 2 of the 4 tries fit"),
+        ("delay", 3, 1, "delay does not count in the timeout"),
+    ] {
+        assert_eq!(ask_slow(case), (504, seconds, requests), "{case}");
+        app.press(&format!("\x1b/x-case={case}\n"));
+        let sent = format!("504 after {seconds}s, with {requests} request");
+        app.see(&[&sent, warning]).await;
+    }
+
+    assert_eq!(ask_slow("abort"), (418, 0, 0));
+    app.simulate("GET slow:9080/slow x-case=abort");
+    app.see(&["418: the route injects this error"]).await;
 }
